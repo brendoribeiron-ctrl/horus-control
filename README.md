@@ -1,0 +1,71 @@
+# Horus-control
+
+KVM por software para Windows, escrito em Rust: um teclado e um mouse controlando
+dois PCs pela rede, indo e voltando pela borda da tela (no estilo do Input Director).
+Também tem um modo de **segundo mouse**: um mouse de outro PC (ou um segundo mouse
+local) vira um cursor independente no mesmo monitor, via toque sintético.
+
+> Estado: protótipo. Funciona na rede local; testado em loopback e com a interface.
+> Veja as limitações no fim.
+
+## Recursos
+
+- Vai e volta pela borda da tela, com a posição do cursor preservada entre resoluções diferentes
+- Teclado e mouse (botões, rolagem vertical e horizontal)
+- Área de transferência (texto) sincronizada
+- Conexão criptografada (ChaCha20-Poly1305), chave da sessão nova a cada conexão
+- Interface com ícone na bandeja, ou linha de comando
+- Executáveis únicos, sem dependências em tempo de execução
+
+## Uso pela interface
+
+Abra o `horus-control.exe` sem argumentos (duplo clique). É um único executável: sem
+argumentos mostra a janela; com argumentos roda como motor de linha de comando.
+Escolha o modo, a porta, uma senha (a mesma nos dois PCs) e clique no lado onde o
+outro PC fica. Um PC deixa o campo IP vazio (aguarda), o outro informa o IP do primeiro.
+
+## Uso pela linha de comando
+
+```
+horus-control link <porta> <senha> <left|right|top|bottom> [ip-do-outro-pc]
+horus-control receive <porta> <senha>
+horus-control send <ip> <porta> <senha>
+```
+
+Exemplo, PC A à esquerda do PC B:
+
+```
+# PC A (escuta)
+horus-control link 7777 minhasenha right
+# PC B (conecta)
+horus-control link 7777 minhasenha left IP-DO-A
+```
+
+Use `-` no lugar da senha para lê-la da variável de ambiente `HORUS_PASSWORD`.
+
+**Atalhos:** `Ctrl+Alt+End` devolve o controle ao PC atual; `Ctrl+Alt+Q` fecha o programa.
+
+## Compilar
+
+Precisa do Rust e do Visual Studio Build Tools (workload C++).
+
+```
+cargo build --release
+```
+
+Gera um único arquivo: `target/release/horus-control.exe`.
+
+## Limitações
+
+- Não envia `Ctrl+Alt+Del`; não funciona na tela de login nem em apps como administrador
+  no PC controlado (exigiria um serviço do Windows)
+- A chave é derivada da senha: use uma senha longa
+- A interface guarda a senha em texto simples em `%APPDATA%\horus-control\config.ini`
+- Só texto na área de transferência
+- O clique direito e a rolagem do modo "segundo mouse" ainda não existem
+- Windows apenas
+
+## Aviso
+
+Este programa permite que outro computador digite e clique neste. Use só em redes de
+confiança e com senha forte.

@@ -1,0 +1,582 @@
+// Horus-control GUI: janela de configuracao + icone na bandeja.
+// Ela abre o motor (este mesmo exe, com argumentos) escondido e mostra o que ele diz.
+
+
+
+use std::io::{BufRead, BufReader};
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+const ID_MODE: i32 = 101;
+const ID_IP: i32 = 102;
+const ID_PORT: i32 = 103;
+const ID_PASS: i32 = 104;
+const ID_CANVAS: i32 = 105;
+const ID_AUTO: i32 = 106;
+const ID_START: i32 = 107;
+const ID_STATUS: i32 = 108;
+const ID_LOG: i32 = 109;
+const ID_EXIT: i32 = 110;
+const ID_LBL_IP: i32 = 111;
+const ID_LBL_SIDE: i32 = 112;
+const IDM_OPEN: usize = 201;
+const IDM_TOGGLE: usize = 202;
+const IDM_QUIT: usize = 203;
+
+const WM_LOG: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+
+static SIDE: AtomicU8 = AtomicU8::new(1); // 0 esq, 1 dir, 2 cima, 3 baixo
+static CHILD: Mutex<Option<Child>> = Mutex::new(None);
+static LOG_Q: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MAIN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static SCALE: Mutex<f32> = Mutex::new(1.0);
+
+fn sc(v: i32) -> i32 {
+    (v as f32 * *SCALE.lock().unwrap()).round() as i32
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
+}
+
+pub fn gui_main() -> Result<()> {
+    unsafe {
+        let _ = SetProcessDPIAware();
+        *SCALE.lock().unwrap() = GetDpiForSystem() as f32 / 96.0;
+        let hinst = GetModuleHandleW(None)?;
+
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(canvas_proc), hInstance: hinst.into(),
+            lpszClassName: w!("HorusLayout"), hCursor: LoadCursorW(None, IDC_HAND)?, ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(main_proc), hInstance: hinst.into(), lpszClassName: w!("HorusGui"),
+            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
+            hCursor: LoadCursorW(None, IDC_ARROW)?, hIcon: LoadIconW(None, IDI_APPLICATION)?, ..Default::default()
+        });
+
+        let (w, h) = (sc(480), sc(660));
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0), w!("HorusGui"), w!("Horus-control"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            CW_USEDEFAULT, CW_USEDEFAULT, w, h, None, None, Some(hinst.into()), None,
+        )?;
+        MAIN.store(hwnd.0 as isize, Ordering::SeqCst);
+
+        let autostart_flag = std::env::args().any(|a| a == "--autostart");
+        if autostart_flag && !load_config(hwnd).is_empty() {
+            start_engine(hwnd);
+        } else if !autostart_flag {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if !IsDialogMessageW(hwnd, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- criacao dos controles
+
+unsafe fn mk(hwnd: HWND, class: PCWSTR, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32, h: i32, id: i32) -> HWND {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap();
+        let c = CreateWindowExW(
+            WINDOW_EX_STYLE(ex), class, &HSTRING::from(text), WINDOW_STYLE(style | WS_CHILD.0 | WS_VISIBLE.0),
+            sc(x), sc(y), sc(w), sc(h), Some(hwnd), Some(HMENU(id as isize as *mut _)), Some(hinst.into()), None,
+        ).unwrap();
+        c
+    }
+}
+
+unsafe fn create_controls(hwnd: HWND) {
+    unsafe {
+        let tab = WS_TABSTOP.0;
+        mk(hwnd, w!("STATIC"), "Modo", 0, 0, 20, 20, 90, 22, 0);
+        let mode = mk(hwnd, w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | tab, 0, 140, 16, 310, 200, ID_MODE);
+        for t in ["Vai e volta: teclado + mouse nos 2 PCs", "Receber mouse 2 (este PC tem o monitor)", "Enviar mouse 2 (este PC tem o mouse)"] {
+            SendMessageW(mode, CB_ADDSTRING, None, Some(LPARAM(HSTRING::from(t).as_ptr() as isize)));
+        }
+        SendMessageW(mode, CB_SETCURSEL, Some(WPARAM(0)), None);
+
+        mk(hwnd, w!("STATIC"), "IP do outro PC", 0, 0, 20, 58, 100, 22, ID_LBL_IP);
+        mk(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL as u32 | WS_BORDER.0 | tab, 0, 140, 54, 190, 26, ID_IP);
+        mk(hwnd, w!("STATIC"), "(opcional)", 0, 0, 338, 58, 130, 22, 0);
+
+        mk(hwnd, w!("STATIC"), "Porta", 0, 0, 20, 96, 90, 22, 0);
+        mk(hwnd, w!("EDIT"), "7777", ES_NUMBER as u32 | WS_BORDER.0 | tab, 0, 140, 92, 80, 26, ID_PORT);
+
+        mk(hwnd, w!("STATIC"), "Senha", 0, 0, 20, 134, 90, 22, 0);
+        mk(hwnd, w!("EDIT"), "", ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32 | WS_BORDER.0 | tab, 0, 140, 130, 190, 26, ID_PASS);
+
+        mk(hwnd, w!("STATIC"), "Onde fica o outro PC? (clique no lado)", 0, 0, 20, 172, 430, 22, ID_LBL_SIDE);
+        mk(hwnd, w!("HorusLayout"), "", 0, 0, 20, 196, 430, 190, ID_CANVAS);
+
+        mk(hwnd, w!("BUTTON"), "Iniciar junto com o Windows", BS_AUTOCHECKBOX as u32 | tab, 0, 20, 396, 300, 24, ID_AUTO);
+        mk(hwnd, w!("BUTTON"), "Iniciar", BS_DEFPUSHBUTTON as u32 | tab, 0, 20, 430, 200, 38, ID_START);
+        mk(hwnd, w!("BUTTON"), "Sair do programa", BS_PUSHBUTTON as u32 | tab, 0, 240, 430, 210, 38, ID_EXIT);
+
+        mk(hwnd, w!("STATIC"), "Parado", 0, 0, 20, 482, 430, 24, ID_STATUS);
+        mk(hwnd, w!("EDIT"), "", ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL.0 | WS_BORDER.0, 0, 20, 510, 430, 100, ID_LOG);
+
+        // fonte moderna em todos os controles
+        let font = CreateFontW(-sc(16), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+        let _ = EnumChildWindows(Some(hwnd), Some(set_font), LPARAM(font.0 as isize));
+        let _ = SetFocus(Some(mode));
+    }
+}
+
+unsafe extern "system" fn set_font(h: HWND, l: LPARAM) -> BOOL {
+    unsafe {
+        SendMessageW(h, WM_SETFONT, Some(WPARAM(l.0 as usize)), Some(LPARAM(1)));
+        BOOL(1)
+    }
+}
+
+// ---------------------------------------------------------------- janela principal
+
+unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_CREATE => {
+                create_controls(h);
+                add_tray(h);
+                load_config(h);
+                update_mode_ui(h);
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                let id = (w.0 & 0xFFFF) as i32;
+                let code = ((w.0 >> 16) & 0xFFFF) as u32;
+                match id {
+                    ID_START => toggle_engine(h),
+                    ID_EXIT => quit(h),
+                    ID_MODE if code == CBN_SELCHANGE => update_mode_ui(h),
+                    ID_AUTO => set_autostart(is_checked(h, ID_AUTO)),
+                    x if x as usize == IDM_OPEN => show_window(h),
+                    x if x as usize == IDM_TOGGLE => toggle_engine(h),
+                    x if x as usize == IDM_QUIT => quit(h),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_LOG => {
+                let lines: Vec<String> = std::mem::take(&mut *LOG_Q.lock().unwrap());
+                for line in lines {
+                    on_engine_line(h, &line);
+                }
+                LRESULT(0)
+            }
+            WM_TRAY => {
+                match (l.0 & 0xFFFF) as u32 {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_window(h),
+                    WM_RBUTTONUP => tray_menu(h),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_SYSCOMMAND if (w.0 & 0xFFF0) == SC_MINIMIZE as usize => {
+                let _ = ShowWindow(h, SW_HIDE); // minimizar = ir para a bandeja
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = ShowWindow(h, SW_HIDE); // fechar a janela mantem na bandeja
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(h, m, w, l),
+        }
+    }
+}
+
+unsafe fn show_window(h: HWND) {
+    unsafe {
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = SetForegroundWindow(h);
+    }
+}
+
+unsafe fn quit(h: HWND) {
+    unsafe {
+        save_config(h);
+        stop_engine();
+        remove_tray(h);
+        let _ = DestroyWindow(h);
+    }
+}
+
+fn is_checked(h: HWND, id: i32) -> bool {
+    unsafe { SendMessageW(GetDlgItem(Some(h), id).unwrap(), BM_GETCHECK, None, None).0 == 1 }
+}
+
+fn get_text(h: HWND, id: i32) -> String {
+    unsafe {
+        let c = GetDlgItem(Some(h), id).unwrap();
+        let mut buf = [0u16; 512];
+        let n = GetWindowTextW(c, &mut buf);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+}
+
+fn set_text(h: HWND, id: i32, t: &str) {
+    unsafe {
+        let _ = SetWindowTextW(GetDlgItem(Some(h), id).unwrap(), &HSTRING::from(t));
+    }
+}
+
+fn mode_index(h: HWND) -> usize {
+    unsafe { SendMessageW(GetDlgItem(Some(h), ID_MODE).unwrap(), CB_GETCURSEL, None, None).0.max(0) as usize }
+}
+
+unsafe fn update_mode_ui(h: HWND) {
+    unsafe {
+        let m = mode_index(h);
+        // 0 link: IP opcional, canvas ativo | 1 receber: sem IP | 2 enviar: IP obrigatorio
+        let _ = EnableWindow(GetDlgItem(Some(h), ID_IP).unwrap(), m != 1);
+        let _ = EnableWindow(GetDlgItem(Some(h), ID_CANVAS).unwrap(), m == 0);
+        let _ = EnableWindow(GetDlgItem(Some(h), ID_LBL_SIDE).unwrap(), m == 0);
+        let _ = InvalidateRect(GetDlgItem(Some(h), ID_CANVAS).ok(), None, true);
+    }
+}
+
+// ---------------------------------------------------------------- canvas do layout
+
+unsafe extern "system" fn canvas_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(h, &mut rc);
+                let enabled = IsWindowEnabled(h).as_bool();
+                let (cw, ch) = (rc.right, rc.bottom);
+
+                let bg = CreateSolidBrush(rgb(250, 250, 252));
+                FillRect(dc, &rc, bg);
+                let _ = DeleteObject(bg.into());
+                let border = CreatePen(PS_SOLID, 1, rgb(200, 200, 208));
+                let old_pen = SelectObject(dc, border.into());
+                let nb = GetStockObject(NULL_BRUSH);
+                let old_b = SelectObject(dc, nb);
+                let _ = Rectangle(dc, 0, 0, cw, ch);
+                SelectObject(dc, old_pen);
+                SelectObject(dc, old_b);
+                let _ = DeleteObject(border.into());
+
+                let (bw, bh, gap) = (sc(110), sc(56), sc(8));
+                let (cx, cy) = (cw / 2 - bw / 2, ch / 2 - bh / 2);
+                let side = SIDE.load(Ordering::SeqCst);
+                let (ox, oy) = match side {
+                    0 => (cx - bw - gap, cy),
+                    1 => (cx + bw + gap, cy),
+                    2 => (cx, cy - bh - gap),
+                    _ => (cx, cy + bh + gap),
+                };
+                let (c_this, c_other) = if enabled {
+                    (rgb(60, 66, 80), rgb(0, 120, 212))
+                } else {
+                    (rgb(170, 170, 176), rgb(200, 200, 206))
+                };
+                draw_box(dc, cx, cy, bw, bh, c_this, "ESTE PC");
+                draw_box(dc, ox, oy, bw, bh, c_other, "OUTRO PC");
+                let _ = EndPaint(h, &ps);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                if !IsWindowEnabled(h).as_bool() {
+                    return LRESULT(0);
+                }
+                let mut rc = RECT::default();
+                let _ = GetClientRect(h, &mut rc);
+                let x = (l.0 & 0xFFFF) as i16 as f32 - rc.right as f32 / 2.0;
+                let y = ((l.0 >> 16) & 0xFFFF) as i16 as f32 - rc.bottom as f32 / 2.0;
+                let side = if (x.abs() / rc.right as f32) > (y.abs() / rc.bottom as f32) {
+                    if x < 0.0 { 0 } else { 1 }
+                } else if y < 0.0 { 2 } else { 3 };
+                SIDE.store(side, Ordering::SeqCst);
+                let _ = InvalidateRect(Some(h), None, true);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(h, m, w, l),
+        }
+    }
+}
+
+unsafe fn draw_box(dc: HDC, x: i32, y: i32, w: i32, h: i32, color: COLORREF, label: &str) {
+    unsafe {
+        let br = CreateSolidBrush(color);
+        let pen = CreatePen(PS_NULL, 0, color);
+        let ob = SelectObject(dc, br.into());
+        let op = SelectObject(dc, pen.into());
+        let _ = RoundRect(dc, x, y, x + w, y + h, sc(10), sc(10));
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        let _ = DeleteObject(br.into());
+        let _ = DeleteObject(pen.into());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, rgb(255, 255, 255));
+        let mut rc = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        let mut t: Vec<u16> = label.encode_utf16().collect();
+        DrawTextW(dc, &mut t, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+// ---------------------------------------------------------------- motor (processo filho)
+
+unsafe fn toggle_engine(h: HWND) {
+    unsafe {
+        if CHILD.lock().unwrap().is_some() {
+            stop_engine();
+            set_status(h, "Parado");
+            set_text(h, ID_START, "Iniciar");
+            append_log(h, "[gui] parado");
+        } else {
+            save_config(h);
+            start_engine(h);
+        }
+    }
+}
+
+fn stop_engine() {
+    if let Some(mut c) = CHILD.lock().unwrap().take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+unsafe fn start_engine(h: HWND) {
+    unsafe {
+        let mode = mode_index(h);
+        let ip = get_text(h, ID_IP).trim().to_string();
+        let port = get_text(h, ID_PORT).trim().to_string();
+        let pass = get_text(h, ID_PASS);
+        if pass.is_empty() {
+            set_status(h, "Digite uma senha (a mesma nos dois PCs)");
+            return;
+        }
+        if mode == 2 && ip.is_empty() {
+            set_status(h, "Neste modo e preciso informar o IP do outro PC");
+            return;
+        }
+        let port = if port.is_empty() { "7777".to_string() } else { port };
+        let side = ["left", "right", "top", "bottom"][SIDE.load(Ordering::SeqCst) as usize % 4];
+        let args: Vec<String> = match mode {
+            0 => {
+                let mut a = vec!["link".into(), port.clone(), "-".into(), side.into()];
+                if !ip.is_empty() { a.push(ip.clone()); }
+                a
+            }
+            1 => vec!["receive".into(), port.clone(), "-".into()],
+            _ => vec!["send".into(), ip.clone(), port.clone(), "-".into()],
+        };
+        // o proprio executavel, com argumentos, roda como motor
+        let Ok(exe) = std::env::current_exe() else {
+            set_status(h, "Nao consegui localizar o proprio executavel");
+            return;
+        };
+        let child = Command::new(exe)
+            .args(&args)
+            .env("HORUS_PASSWORD", &pass)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn();
+        match child {
+            Ok(mut c) => {
+                let out = c.stdout.take();
+                let err = c.stderr.take();
+                *CHILD.lock().unwrap() = Some(c);
+                let hw = h.0 as isize;
+                for r in [out.map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), err.map(|e| Box::new(e) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(r).lines().map_while(|l| l.ok()) {
+                            LOG_Q.lock().unwrap().push(line);
+                            let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_LOG, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                }
+                set_text(h, ID_START, "Parar");
+                set_status(h, if mode == 1 || (mode == 0 && ip.is_empty()) { "Aguardando conexao do outro PC..." } else { "Conectando..." });
+                append_log(h, "[gui] iniciado");
+            }
+            Err(e) => set_status(h, &format!("Falha ao iniciar: {e}")),
+        }
+    }
+}
+
+unsafe fn on_engine_line(h: HWND, line: &str) {
+    unsafe {
+        append_log(h, line);
+        let status = if line.contains("pareado") {
+            Some("Conectado ao outro PC")
+        } else if line.contains("desconectado") || line.contains("conexao encerrada") {
+            Some("Desconectado. Tentando de novo...")
+        } else if line.contains("controlando o OUTRO PC") {
+            Some("Controlando o OUTRO PC (Ctrl+Alt+End volta)")
+        } else if line.contains("controle de volta") {
+            Some("Conectado. Controle neste PC")
+        } else if line.contains("aguardando conexao") {
+            Some("Aguardando conexao do outro PC...")
+        } else if line.contains("nao consegui abrir a porta") {
+            Some("Porta em uso ou bloqueada")
+        } else {
+            None
+        };
+        if let Some(s) = status {
+            set_status(h, s);
+        }
+    }
+}
+
+fn set_status(h: HWND, s: &str) {
+    set_text(h, ID_STATUS, s);
+    update_tray_tip(h, s);
+}
+
+fn append_log(h: HWND, line: &str) {
+    unsafe {
+        let log = GetDlgItem(Some(h), ID_LOG).unwrap();
+        let len = GetWindowTextLengthW(log);
+        let _ = SendMessageW(log, 0x00B1u32, Some(WPARAM(len as usize)), Some(LPARAM(len as isize)));
+        let t = HSTRING::from(format!("{line}\r\n"));
+        let _ = SendMessageW(log, 0x00C2u32, Some(WPARAM(0)), Some(LPARAM(t.as_ptr() as isize)));
+    }
+}
+
+// ---------------------------------------------------------------- bandeja
+
+fn tray_data(h: HWND, tip: &str) -> NOTIFYICONDATAW {
+    unsafe {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: h, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_TRAY,
+            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            ..Default::default()
+        };
+        let t: Vec<u16> = format!("Horus-control - {tip}").encode_utf16().take(127).collect();
+        nid.szTip[..t.len()].copy_from_slice(&t);
+        nid
+    }
+}
+
+unsafe fn add_tray(h: HWND) {
+    unsafe { let _ = Shell_NotifyIconW(NIM_ADD, &tray_data(h, "Parado")); }
+}
+
+fn update_tray_tip(h: HWND, tip: &str) {
+    unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &tray_data(h, tip)); }
+}
+
+unsafe fn remove_tray(h: HWND) {
+    unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(h, "")); }
+}
+
+unsafe fn tray_menu(h: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu().unwrap();
+        let running = CHILD.lock().unwrap().is_some();
+        let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN, w!("Abrir"));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_TOGGLE, if running { w!("Parar") } else { w!("Iniciar") });
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, w!("Sair"));
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(h);
+        let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, Some(0), h, None);
+        let _ = DestroyMenu(menu);
+    }
+}
+
+// ---------------------------------------------------------------- configuracao e autostart
+
+fn config_path() -> std::path::PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    std::path::Path::new(&base).join("horus-control").join("config.ini")
+}
+
+fn save_config(h: HWND) {
+    let p = config_path();
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let txt = format!(
+        "mode={}\nip={}\nport={}\npass={}\nside={}\nauto={}\n",
+        mode_index(h), get_text(h, ID_IP), get_text(h, ID_PORT), get_text(h, ID_PASS),
+        SIDE.load(Ordering::SeqCst), is_checked(h, ID_AUTO) as u8
+    );
+    let _ = std::fs::write(p, txt);
+}
+
+/// devolve a senha carregada (vazia = sem configuracao salva)
+fn load_config(h: HWND) -> String {
+    let Ok(txt) = std::fs::read_to_string(config_path()) else { return String::new() };
+    let mut pass = String::new();
+    for line in txt.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        unsafe {
+            match k {
+                "mode" => {
+                    let i = v.parse::<usize>().unwrap_or(0).min(2);
+                    SendMessageW(GetDlgItem(Some(h), ID_MODE).unwrap(), CB_SETCURSEL, Some(WPARAM(i)), None);
+                }
+                "ip" => set_text(h, ID_IP, v),
+                "port" => set_text(h, ID_PORT, v),
+                "pass" => { set_text(h, ID_PASS, v); pass = v.to_string(); }
+                "side" => SIDE.store(v.parse::<u8>().unwrap_or(1).min(3), Ordering::SeqCst),
+                "auto" => {
+                    SendMessageW(GetDlgItem(Some(h), ID_AUTO).unwrap(), BM_SETCHECK, Some(WPARAM((v == "1") as usize)), None);
+                }
+                _ => {}
+            }
+        }
+    }
+    unsafe {
+        update_mode_ui(h);
+        let _ = InvalidateRect(GetDlgItem(Some(h), ID_CANVAS).ok(), None, true);
+    }
+    pass
+}
+
+fn set_autostart(on: bool) {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"), Some(0), KEY_SET_VALUE, &mut key).is_err() {
+            return;
+        }
+        if on {
+            if let Ok(exe) = std::env::current_exe() {
+                let cmd = format!("\"{}\" --autostart", exe.display());
+                let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                let _ = RegSetValueExW(key, w!("HorusControl"), None, REG_SZ, Some(bytes));
+            }
+        } else {
+            let _ = RegDeleteValueW(key, w!("HorusControl"));
+        }
+        let _ = RegCloseKey(key);
+    }
+}
