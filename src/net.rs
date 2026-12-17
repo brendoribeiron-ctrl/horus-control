@@ -10,7 +10,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -33,6 +33,10 @@ pub enum Msg {
     Button(u16, u16),     // flags de botao (formato Raw Input) + dado (roda)
     Key(u16, u16, u8),    // vk, scancode, bit0=extended bit1=soltar
     Clip(String),         // texto da area de transferencia
+    FileBegin(u32, Vec<(String, u64)>), // arquivos copiados: id da copia, (caminho relativo, tamanho)
+    FileData(u32, u32, Vec<u8>),        // id, indice do arquivo, pedaco
+    FileEnd(u32),                       // todos os arquivos enviados
+    ClipImg(Vec<u8>),     // imagem da area de transferencia (DIB)
     Ping,                 // batimento: mantem a conexao viva e detecta quedas
     M2(u16, i16, i16, u16), // modo "segundo mouse": flags, dx, dy, dado
     // eventos internos (nao vao pela rede)
@@ -53,6 +57,25 @@ impl Msg {
             Msg::Key(vk, sc, fl) => { v.push(7); v.extend(vk.to_le_bytes()); v.extend(sc.to_le_bytes()); v.push(*fl); }
             Msg::Clip(t) => { v.push(8); v.extend(t.as_bytes()); }
             Msg::Ping => v.push(10),
+            Msg::ClipImg(b) => { v.push(14); v.extend(b); }
+            Msg::FileBegin(id, files) => {
+                v.push(15);
+                v.extend(id.to_le_bytes());
+                v.extend((files.len() as u32).to_le_bytes());
+                for (p, size) in files {
+                    let pb = p.as_bytes();
+                    v.extend((pb.len() as u16).to_le_bytes());
+                    v.extend(pb);
+                    v.extend(size.to_le_bytes());
+                }
+            }
+            Msg::FileData(id, idx, data) => {
+                v.push(16);
+                v.extend(id.to_le_bytes());
+                v.extend(idx.to_le_bytes());
+                v.extend(data);
+            }
+            Msg::FileEnd(id) => { v.push(17); v.extend(id.to_le_bytes()); }
             Msg::LeaveHome => v.push(13),
             Msg::EnterFar(r) => { v.push(11); v.extend(r.to_le_bytes()); }
             Msg::LeaveFar(r) => { v.push(12); v.extend(r.to_le_bytes()); }
@@ -80,6 +103,32 @@ impl Msg {
             8 => Msg::Clip(String::from_utf8_lossy(&b[1..]).into_owned()),
             9 => Msg::M2(u16at(1)?, i16at(3)?, i16at(5)?, u16at(7)?),
             10 => Msg::Ping,
+            14 => Msg::ClipImg(b[1..].to_vec()),
+            15 => {
+                let id = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?);
+                let count = u32::from_le_bytes(b.get(5..9)?.try_into().ok()?) as usize;
+                if count > 20_000 {
+                    return None;
+                }
+                let mut at = 9;
+                let mut files = Vec::with_capacity(count.min(1024));
+                for _ in 0..count {
+                    let len = u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize;
+                    at += 2;
+                    let path = String::from_utf8_lossy(b.get(at..at + len)?).into_owned();
+                    at += len;
+                    let size = u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?);
+                    at += 8;
+                    files.push((path, size));
+                }
+                Msg::FileBegin(id, files)
+            }
+            16 => Msg::FileData(
+                u32::from_le_bytes(b.get(1..5)?.try_into().ok()?),
+                u32::from_le_bytes(b.get(5..9)?.try_into().ok()?),
+                b.get(9..)?.to_vec(),
+            ),
+            17 => Msg::FileEnd(u32::from_le_bytes(b.get(1..5)?.try_into().ok()?)),
             13 => Msg::LeaveHome,
             11 => Msg::EnterFar(u16at(1)?),
             12 => Msg::LeaveFar(u16at(1)?),
@@ -103,6 +152,16 @@ pub static IS_CONNECTOR: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 static CONN: Mutex<Option<Conn>> = Mutex::new(None);
 static QUEUE: Mutex<Vec<Msg>> = Mutex::new(Vec::new());
 static CONN_ID: AtomicU64 = AtomicU64::new(0);
+/// bytes ja entregues a fila de envio e ainda nao escritos na rede (controle de fluxo dos arquivos)
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+pub fn pending_bytes() -> usize {
+    PENDING.load(Ordering::Relaxed)
+}
+
+pub fn conn_id() -> u64 {
+    CONN_ID.load(Ordering::SeqCst)
+}
 static WAKE: Mutex<Option<fn()>> = Mutex::new(None);
 
 pub fn drain() -> Vec<Msg> {
@@ -172,7 +231,10 @@ pub fn send(m: &Msg) {
     frame.extend(ct);
     // so entrega a mensagem para a fila; quem escreve na rede e outra thread.
     // Se a fila encheu, a rede travou: derruba a conexao em vez de travar o PC.
+    let flen = frame.len();
+    PENDING.fetch_add(flen, Ordering::Relaxed);
     if c.tx.try_send(frame).is_err() {
+        PENDING.fetch_sub(flen, Ordering::Relaxed);
         println!("[rede] Conexao perdida: a rede ficou lenta demais ou travou (fila de envio cheia).");
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
     }
@@ -235,7 +297,9 @@ fn session(mut stream: TcpStream, key: [u8; 32], connector: bool, my_side: u8) {
         // thread que escreve na rede, na ordem; encerra quando a conexao e substituida/limpa
         std::thread::spawn(move || {
             for frame in rx {
-                if writer.write_all(&frame).is_err() {
+                let r = writer.write_all(&frame);
+                PENDING.fetch_sub(frame.len(), Ordering::Relaxed);
+                if r.is_err() {
                     let _ = writer.shutdown(std::net::Shutdown::Both);
                     break;
                 }
@@ -270,7 +334,7 @@ fn session(mut stream: TcpStream, key: [u8; 32], connector: bool, my_side: u8) {
             break;
         }
         let len = u32::from_le_bytes(len) as usize;
-        if len > (1 << 20) {
+        if len > (1 << 25) {
             break;
         }
         let mut ct = vec![0u8; len];

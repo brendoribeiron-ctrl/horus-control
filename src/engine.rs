@@ -78,6 +78,7 @@ struct State {
     hk: [Hk; 5], // atalhos: voltar, alternar, sair, enviar-mouse, segurar-para-mexer-o-outro
     last_remote: std::time::Instant, // ultimo movimento recebido do PC que controla
     local_acc: (i32, std::time::Instant), // movimento fisico local acumulado (retomar controle)
+    incoming: Option<Incoming>, // arquivos chegando do outro PC
     steering: bool, // modo 2 cursores: tecla segurada = o mouse daqui mexe so o cursor do outro PC
 }
 
@@ -171,7 +172,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -319,7 +320,8 @@ pub fn engine_main() -> Result<()> {
             }
             Mode::Link => {
                 reg_mouse(hwnd, 1)?; // so observa; nao mexe no mouse local
-                SetTimer(Some(hwnd), 1, 400, None);
+                SetTimer(Some(hwnd), 1, 1000, None); // reserva: o aviso do Windows ja acorda na hora
+                let _ = AddClipboardFormatListener(hwnd);
                 st(|s| s.last_seq = GetClipboardSequenceNumber());
                 net::start(conn.clone(), port, &pass, side.id(), wake);
                 // voltar ao PC de origem (vale nos dois PCs). Pause e Ctrl+Break chegam com codigos diferentes.
@@ -406,6 +408,11 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
 unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match m {
+            0x031D => {
+                // WM_CLIPBOARDUPDATE: algo foi copiado
+                clipboard_tick(h);
+                LRESULT(0)
+            }
             WM_INPUT => {
                 tick();
                 on_raw_input(HRAWINPUT(l.0 as _));
@@ -907,7 +914,7 @@ unsafe fn handle_msg(m: Msg) {
                 }
             }
             Msg::Disconnected => {
-                st(|s| { s.connected = false; s.armed = false; });
+                st(|s| { s.connected = false; s.armed = false; s.incoming = None; });
                 println!("[rede] desconectado");
                 // SEMPRE solta o mouse e o teclado locais, em qualquer estado
                 // (antes so soltava no estado "controlando", e o outro estado deixava os hooks presos)
@@ -981,6 +988,12 @@ unsafe fn handle_msg(m: Msg) {
             }
             Msg::Key(vk, sc, fl) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {
                 inject_key(vk, sc, fl);
+            }
+            Msg::FileBegin(id, files) if mode == Mode::Link => file_begin(id, files),
+            Msg::FileData(id, idx, data) if mode == Mode::Link => file_data(id, idx, &data),
+            Msg::FileEnd(id) if mode == Mode::Link => file_end(id),
+            Msg::ClipImg(b) if mode == Mode::Link => {
+                clipboard_set_image(&b);
             }
             Msg::Clip(t) if mode == Mode::Link => {
                 clipboard_set(&t);
@@ -1294,34 +1307,112 @@ unsafe fn clipboard_tick(hwnd: HWND) {
             return;
         }
         st(|s| s.last_seq = seq);
-        if let Some(t) = clipboard_get(hwnd) {
-            if !t.is_empty() && t.len() < 500_000 {
-                net::send(&Msg::Clip(t));
-            }
+        match clipboard_get(hwnd) {
+            Some(Clip::Text(t)) if !t.is_empty() && t.len() < 500_000 => net::send(&Msg::Clip(t)),
+            Some(Clip::Image(b)) if !b.is_empty() && b.len() <= MAX_IMAGE => net::send(&Msg::ClipImg(b)),
+            Some(Clip::Files(p)) if !p.is_empty() => send_files(p),
+            _ => {}
         }
     }
 }
 
-unsafe fn clipboard_get(hwnd: HWND) -> Option<String> {
+/// maior imagem sincronizada (DIB sem compressao: uma tela cheia passa de 8 MiB)
+const MAX_IMAGE: usize = 24 << 20;
+
+enum Clip {
+    Text(String),
+    Image(Vec<u8>),
+    Files(Vec<String>),
+}
+
+/// Gerenciadores de senha e outras fontes privadas pedem que ninguem copie o conteudo.
+unsafe fn clipboard_is_private() -> bool {
+    unsafe {
+        for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")] {
+            let f = RegisterClipboardFormatW(name);
+            if f != 0 && IsClipboardFormatAvailable(f).is_ok() {
+                return true;
+            }
+        }
+        let f = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        if f != 0 && IsClipboardFormatAvailable(f).is_ok() {
+            if let Ok(h) = GetClipboardData(f) {
+                let g = HGLOBAL(h.0);
+                let p = GlobalLock(g) as *const i32;
+                let zero = !p.is_null() && GlobalSize(g) >= 4 && *p == 0;
+                let _ = GlobalUnlock(g);
+                if zero {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+unsafe fn clipboard_get(hwnd: HWND) -> Option<Clip> {
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {
             return None;
         }
         let mut out = None;
-        if let Ok(h) = GetClipboardData(13) {
-            let g = HGLOBAL(h.0);
-            let p = GlobalLock(g) as *const u16;
-            if !p.is_null() {
-                let mut n = 0usize;
-                while *p.add(n) != 0 && n < 400_000 {
-                    n += 1;
+        if !clipboard_is_private() {
+            if let Ok(h) = GetClipboardData(15) {
+                // CF_HDROP: arquivos copiados no Explorer
+                let hd = windows::Win32::UI::Shell::HDROP(h.0);
+                let count = windows::Win32::UI::Shell::DragQueryFileW(hd, u32::MAX, None);
+                let mut paths = Vec::new();
+                for i in 0..count.min(500) {
+                    let len = windows::Win32::UI::Shell::DragQueryFileW(hd, i, None) as usize;
+                    let mut buf = vec![0u16; len + 1];
+                    windows::Win32::UI::Shell::DragQueryFileW(hd, i, Some(&mut buf));
+                    paths.push(String::from_utf16_lossy(&buf[..len]));
                 }
-                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+                out = Some(Clip::Files(paths));
+            } else if let Ok(h) = GetClipboardData(13) {
+                let g = HGLOBAL(h.0);
+                let p = GlobalLock(g) as *const u16;
+                if !p.is_null() {
+                    let mut n = 0usize;
+                    while *p.add(n) != 0 && n < 400_000 {
+                        n += 1;
+                    }
+                    out = Some(Clip::Text(String::from_utf16_lossy(std::slice::from_raw_parts(p, n))));
+                    let _ = GlobalUnlock(g);
+                }
+            } else if let Ok(h) = GetClipboardData(8) {
+                // CF_DIB: imagem copiada
+                let g = HGLOBAL(h.0);
+                let size = GlobalSize(g);
+                let p = GlobalLock(g) as *const u8;
+                if !p.is_null() && size > 0 && size <= MAX_IMAGE {
+                    out = Some(Clip::Image(std::slice::from_raw_parts(p, size).to_vec()));
+                }
                 let _ = GlobalUnlock(g);
             }
         }
         let _ = CloseClipboard();
         out
+    }
+}
+
+unsafe fn clipboard_set_image(dib: &[u8]) {
+    unsafe {
+        let hwnd = st(|s| s.hwnd);
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return;
+        }
+        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, dib.len()) {
+            let p = GlobalLock(g) as *mut u8;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(dib.as_ptr(), p, dib.len());
+                let _ = GlobalUnlock(g);
+                let _ = EmptyClipboard();
+                let _ = SetClipboardData(8, Some(HANDLE(g.0)));
+            }
+        }
+        let _ = CloseClipboard();
+        st(|s| s.last_seq = GetClipboardSequenceNumber());
     }
 }
 
@@ -1344,6 +1435,193 @@ unsafe fn clipboard_set(text: &str) {
         }
         let _ = CloseClipboard();
         // nao reenviar o que acabamos de receber
+        st(|s| s.last_seq = GetClipboardSequenceNumber());
+    }
+}
+
+
+// ---------------------------------------------------------------- arquivos na area de transferencia
+
+/// Limite do que se copia pela rede: a copia e feita inteira assim que voce da Ctrl+C.
+const MAX_FILES_TOTAL: u64 = 256 << 20;
+const MAX_FILE_COUNT: usize = 5000;
+const CHUNK: usize = 128 << 10;
+
+struct Incoming {
+    id: u32,
+    dir: std::path::PathBuf,
+    files: Vec<(String, u64)>,
+    cur: Option<(u32, std::fs::File)>,
+    got: u64,
+    total: u64,
+}
+
+fn walk(rel: String, path: &std::path::Path, out: &mut Vec<(String, std::path::PathBuf, u64)>, total: &mut u64) -> bool {
+    let Ok(md) = std::fs::metadata(path) else { return true };
+    if md.is_dir() {
+        let Ok(rd) = std::fs::read_dir(path) else { return true };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !walk(format!("{rel}\\{name}"), &e.path(), out, total) {
+                return false;
+            }
+        }
+        true
+    } else {
+        *total += md.len();
+        out.push((rel, path.to_path_buf(), md.len()));
+        out.len() <= MAX_FILE_COUNT && *total <= MAX_FILES_TOTAL
+    }
+}
+
+/// Manda os arquivos copiados para o outro PC (em outra thread, aos pedacos, sem travar o mouse).
+fn send_files(paths: Vec<String>) {
+    std::thread::spawn(move || {
+        let mut list = Vec::new();
+        let mut total = 0u64;
+        for p in &paths {
+            let path = std::path::Path::new(p);
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+            if !walk(name, path, &mut list, &mut total) {
+                println!("[clip] Arquivos grandes demais para copiar pela rede (limite {} MB ou {} arquivos).", MAX_FILES_TOTAL >> 20, MAX_FILE_COUNT);
+                return;
+            }
+        }
+        if list.is_empty() {
+            return;
+        }
+        let id = (now_ms() & 0xFFFF_FFFF) as u32;
+        let conn = net::conn_id();
+        println!("[clip] Enviando {} arquivo(s), {:.1} MB...", list.len(), total as f64 / 1_048_576.0);
+        net::send(&Msg::FileBegin(id, list.iter().map(|(r, _, s)| (r.clone(), *s)).collect()));
+        use std::io::Read;
+        let mut buf = vec![0u8; CHUNK];
+        for (i, (_, path, _)) in list.iter().enumerate() {
+            let Ok(mut f) = std::fs::File::open(path) else {
+                println!("[clip] Nao consegui ler {} (em uso?). Copia cancelada.", path.display());
+                return;
+            };
+            loop {
+                // controle de fluxo: nao enche a fila de envio (o mouse passa pela mesma fila)
+                while net::pending_bytes() > (2 << 20) {
+                    if net::conn_id() != conn || !net::is_connected() {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let n = f.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                net::send(&Msg::FileData(id, i as u32, buf[..n].to_vec()));
+            }
+        }
+        net::send(&Msg::FileEnd(id));
+    });
+}
+
+fn safe_rel(p: &str) -> bool {
+    !p.is_empty()
+        && p.split(['\\', '/']).all(|c| !c.is_empty() && c != "." && c != ".." && !c.contains(':'))
+}
+
+fn file_begin(id: u32, files: Vec<(String, u64)>) {
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    if files.is_empty() || files.len() > MAX_FILE_COUNT || total > MAX_FILES_TOTAL || !files.iter().all(|f| safe_rel(&f.0)) {
+        println!("[clip] Arquivos recebidos recusados (caminho invalido ou grandes demais).");
+        return;
+    }
+    // pasta so nossa, no temporario; a copia anterior e apagada
+    let root = std::env::temp_dir().join("horus-clip");
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join(id.to_string());
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for (rel, size) in &files {
+        if *size == 0 {
+            let p = dir.join(rel);
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::File::create(p);
+        }
+    }
+    println!("[clip] Recebendo {} arquivo(s), {:.1} MB...", files.len(), total as f64 / 1_048_576.0);
+    st(|s| s.incoming = Some(Incoming { id, dir, files, cur: None, got: 0, total }));
+}
+
+fn file_data(id: u32, idx: u32, data: &[u8]) {
+    use std::io::Write;
+    st(|s| {
+        let Some(inc) = s.incoming.as_mut().filter(|i| i.id == id) else { return };
+        let Some((rel, _)) = inc.files.get(idx as usize) else { return };
+        inc.got += data.len() as u64;
+        if inc.got > inc.total {
+            s.incoming = None; // mandou mais do que anunciou
+            return;
+        }
+        if inc.cur.as_ref().map(|c| c.0) != Some(idx) {
+            let p = inc.dir.join(rel);
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            match std::fs::File::create(&p) {
+                Ok(f) => inc.cur = Some((idx, f)),
+                Err(_) => {
+                    s.incoming = None;
+                    return;
+                }
+            }
+        }
+        if let Some((_, f)) = inc.cur.as_mut() {
+            let _ = f.write_all(data);
+        }
+    });
+}
+
+fn file_end(id: u32) {
+    let Some(inc) = st(|s| s.incoming.take()).filter(|i| i.id == id) else { return };
+    drop(inc.cur);
+    let mut tops: Vec<std::path::PathBuf> = Vec::new();
+    for (rel, _) in &inc.files {
+        let first = rel.split(['\\', '/']).next().unwrap_or(rel);
+        let p = inc.dir.join(first);
+        if !tops.contains(&p) {
+            tops.push(p);
+        }
+    }
+    unsafe { clipboard_set_files(&tops) };
+    println!("[clip] {} item(ns) na area de transferencia: use Ctrl+V.", tops.len());
+}
+
+unsafe fn clipboard_set_files(paths: &[std::path::PathBuf]) {
+    unsafe {
+        let hwnd = st(|s| s.hwnd);
+        // DROPFILES: pFiles = 20, pt = (0,0), fNC = 0, fWide = 1; depois os caminhos UTF-16 separados por 0 e um 0 final
+        let mut buf: Vec<u8> = Vec::new();
+        for v in [20i32, 0, 0, 0, 1] {
+            buf.extend(v.to_le_bytes());
+        }
+        for p in paths {
+            for u in p.to_string_lossy().encode_utf16().chain(std::iter::once(0)) {
+                buf.extend(u.to_le_bytes());
+            }
+        }
+        buf.extend([0u8, 0]);
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return;
+        }
+        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, buf.len()) {
+            let p = GlobalLock(g) as *mut u8;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), p, buf.len());
+                let _ = GlobalUnlock(g);
+                let _ = EmptyClipboard();
+                let _ = SetClipboardData(15, Some(HANDLE(g.0)));
+            }
+        }
+        let _ = CloseClipboard();
         st(|s| s.last_seq = GetClipboardSequenceNumber());
     }
 }
