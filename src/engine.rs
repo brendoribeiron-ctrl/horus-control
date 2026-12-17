@@ -76,6 +76,8 @@ struct State {
     pend: (i32, i32),
     last_flush: std::time::Instant,
     hk: [Hk; 5], // atalhos: voltar, alternar, sair, enviar-mouse, segurar-para-mexer-o-outro
+    last_remote: std::time::Instant, // ultimo movimento recebido do PC que controla
+    local_acc: (i32, std::time::Instant), // movimento fisico local acumulado (retomar controle)
     steering: bool, // modo 2 cursores: tecla segurada = o mouse daqui mexe so o cursor do outro PC
 }
 
@@ -169,7 +171,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, steering: false, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -586,6 +588,23 @@ unsafe fn on_raw_local(dev: isize, relative: bool, dx: i32, dy: i32, flags: u32,
     }
 }
 
+/// So retoma o controle com movimento FISICO deliberado: o outro PC nao pode estar movendo
+/// agora (senao e so tremida/encosto no mouse) e o movimento precisa somar ~80 px em 0,4 s.
+fn wants_control_back(dx: i32, dy: i32) -> bool {
+    use std::time::{Duration, Instant};
+    st(|s| {
+        if s.last_remote.elapsed() < Duration::from_millis(1500) {
+            s.local_acc = (0, Instant::now());
+            return false;
+        }
+        if s.local_acc.1.elapsed() > Duration::from_millis(400) {
+            s.local_acc.0 = 0;
+        }
+        s.local_acc = (s.local_acc.0 + dx.abs() + dy.abs(), Instant::now());
+        s.local_acc.0 >= 80
+    })
+}
+
 unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
     unsafe {
         let (ctl, side, connected) = st(|s| (s.ctl, s.side, s.connected));
@@ -638,7 +657,7 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
                 // o dono deste PC mexeu no mouse FISICO (movimento injetado nao gera Raw Input):
                 // retoma o controle e avisa o outro PC. Se o cursor ja esta na borda do outro PC,
                 // o mesmo movimento ja passa para la (A -> B enquanto B estava no A).
-                if relative && (dx != 0 || dy != 0) && connected {
+                if relative && (dx != 0 || dy != 0) && connected && wants_control_back(dx, dy) {
                     release_all_keys();
                     st(|s| { s.ctl = Ctl::Local; s.armed = true; });
                     let mut p = POINT::default();
@@ -940,6 +959,7 @@ unsafe fn handle_msg(m: Msg) {
                 }
             }
             Msg::Move(dx, dy) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {
+                st(|s| s.last_remote = std::time::Instant::now());
                 let (dx, dy) = (dx as i32, dy as i32);
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
