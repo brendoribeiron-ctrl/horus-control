@@ -210,7 +210,7 @@ unsafe fn create_controls(hwnd: HWND) {
 
         mkc(hwnd, w!("STATIC"), "Modo", 0, 0, 20, 20, 90, 22, 0);
         let mode = mkc(hwnd, w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | tab, 0, 140, 16, 310, 200, ID_MODE);
-        for t in ["Vai e volta: teclado + mouse nos 2 PCs", "Receber mouse 2 (este PC tem o monitor)", "Enviar mouse 2 (este PC tem o mouse)", "2 mouses neste PC (mesma tela)"] {
+        for t in ["Vai e volta: teclado + mouse nos 2 PCs", "Receber mouse 2 (este PC tem o monitor)", "Enviar mouse 2 (este PC tem o mouse)", "2 mouses neste PC (mesma tela)", "2 cursores nos 2 PCs (sempre, nos dois sentidos)"] {
             SendMessageW(mode, CB_ADDSTRING, None, Some(LPARAM(HSTRING::from(t).as_ptr() as isize)));
         }
         SendMessageW(mode, CB_SETCURSEL, Some(WPARAM(0)), None);
@@ -518,6 +518,11 @@ unsafe fn start_engine(h: HWND) {
             }
             1 => vec!["receive".into(), port.clone(), "-".into()],
             2 => vec!["send".into(), ip.clone(), port.clone(), "-".into()],
+            4 => {
+                let mut a = vec!["dual".into(), port.clone(), "-".into()];
+                if !ip.is_empty() { a.push(ip.clone()); }
+                a
+            }
             _ => vec!["local".into()], // 2 mouses neste PC
         };
         // o proprio executavel, com argumentos, roda como motor
@@ -559,7 +564,7 @@ unsafe fn start_engine(h: HWND) {
                 set_text(h, ID_START, "Parar");
                 set_banner(h, 1, if mode == 3 {
                     "Aperte o botao do MEIO no mouse que sera o mouse 2"
-                } else if mode == 1 || (mode == 0 && ip.is_empty()) {
+                } else if mode == 1 || ((mode == 0 || mode == 4) && ip.is_empty()) {
                     "Aguardando o outro PC conectar..."
                 } else {
                     "Conectando ao outro PC..."
@@ -831,7 +836,7 @@ fn load_config(h: HWND) -> String {
         unsafe {
             match k {
                 "mode" => {
-                    let i = v.parse::<usize>().unwrap_or(0).min(3);
+                    let i = v.parse::<usize>().unwrap_or(0).min(4);
                     SendMessageW(GetDlgItem(Some(h), ID_MODE).unwrap(), CB_SETCURSEL, Some(WPARAM(i)), None);
                 }
                 "ip" => set_text(h, ID_IP, v),

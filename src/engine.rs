@@ -34,7 +34,7 @@ const WM_FORCE_LOCAL: u32 = WM_APP + 1;
 const BUTTON_MASK: u32 = 0x0FFF; // botoes + roda no formato Raw Input
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode { Local, Send, Recv, Link }
+enum Mode { Local, Send, Recv, Link, Dual }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ctl { Local, Remote, Controlled }
@@ -44,6 +44,7 @@ enum Side { Left, Right, Top, Bottom }
 
 impl Side {
     fn id(self) -> u8 { match self { Side::Left => 0, Side::Right => 1, Side::Top => 2, Side::Bottom => 3 } }
+    fn flip(self) -> Side { match self { Side::Left => Side::Right, Side::Right => Side::Left, Side::Top => Side::Bottom, Side::Bottom => Side::Top } }
     fn opposite_id(self) -> u8 { match self { Side::Left => 1, Side::Right => 0, Side::Top => 3, Side::Bottom => 2 } }
 }
 
@@ -70,6 +71,7 @@ struct State {
     // a troca pela borda so vale depois de o cursor se afastar da borda
     // (evita trocar sozinho assim que conecta, com o cursor encostado)
     armed: bool,
+    origin: (i32, i32), // centro do monitor de onde o cursor saiu (destino do atalho de voltar)
     // movimento do mouse acumulado para mandar em lotes (menos pacotes)
     pend: (i32, i32),
     last_flush: std::time::Instant,
@@ -161,7 +163,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -182,7 +184,7 @@ fn wake() {
 pub fn engine_main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let usage = || println!(
-        "Uso:\n  horus-control\n  horus-control receive <porta> <senha>\n  horus-control send <ip> <porta> <senha>\n  horus-control link <porta> <senha> <left|right|top|bottom> [ip-do-outro-pc]"
+        "Uso:\n  horus-control\n  horus-control receive <porta> <senha>\n  horus-control send <ip> <porta> <senha>\n  horus-control dual <porta> <senha> [ip-do-outro-pc]\n  horus-control link <porta> <senha> <left|right|top|bottom> [ip-do-outro-pc]"
     );
     let mut mode = Mode::Local;
     let mut conn: Option<(String, u16)> = None;
@@ -198,6 +200,14 @@ pub fn engine_main() -> Result<()> {
             mode = Mode::Send;
             conn = Some((args[2].clone(), args[3].parse().unwrap_or(7777)));
             pass = args[4].clone();
+        }
+        Some("dual") if args.len() >= 4 => {
+            mode = Mode::Dual;
+            port = args[2].parse().unwrap_or(7777);
+            pass = args[3].clone();
+            if let Some(ip) = args.get(4) {
+                conn = Some((ip.clone(), port));
+            }
         }
         Some("link") if args.len() >= 5 => {
             mode = Mode::Link;
@@ -271,6 +281,19 @@ pub fn engine_main() -> Result<()> {
                 reg_mouse(hwnd, 2)?;
                 println!("Horus-control (local). Toque simulado: {}", if touch_ok { "OK" } else { "indisponivel" });
                 println!("Aperte o BOTAO DO MEIO no mouse que sera o MOUSE 2. Sair: {}", hk_name(k_quit));
+            }
+            Mode::Dual => {
+                // os dois mouses sempre existem: o daqui continua normal e e enviado ao outro PC
+                // como 2o cursor; o do outro PC aparece aqui como 2o cursor (clica de verdade)
+                reg_mouse(hwnd, 1)?;
+                let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
+                move_overlay();
+                st(|s| s.sending = true);
+                if RegisterHotKey(Some(hwnd), 2, to_mod(k_send.mods), k_send.vk).is_err() {
+                    println!("[aviso] {} (ligar/desligar envio) ja esta em uso por outro programa", hk_name(k_send));
+                }
+                net::start(conn.clone(), port, &pass, 254, wake);
+                println!("Dois cursores: seu mouse tambem aparece no outro PC e o mouse dele aparece aqui. {} liga/desliga o envio do seu mouse. Sair: {}", hk_name(k_send), hk_name(k_quit));
             }
             Mode::Recv => {
                 let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
@@ -519,6 +542,11 @@ unsafe fn on_raw_input(hri: HRAWINPUT) {
                 }
             }
             Mode::Local => on_raw_local(dev, relative, dx, dy, flags, data),
+            Mode::Dual => {
+                if st(|s| s.sending) && relative {
+                    net::send(&Msg::M2(flags as u16, dx as i16, dy as i16, data));
+                }
+            }
             Mode::Recv => {}
         }
     }
@@ -570,13 +598,17 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
                 // Assim, cursor ja encostado na borda quando conecta (ou logo apos
                 // voltar) nao dispara a troca sozinho.
                 if !st(|s| s.armed) {
-                    if far_from_edge(side, p) {
+                    if far_from_edge(side, p) && far_from_edge(side.flip(), p) {
                         st(|s| s.armed = true);
                     }
                     return;
                 }
+                // ciclo: a borda de frente para o outro PC vai para ele; a borda oposta
+                // (o fim da fila) tambem vai, entrando pelo lado oposto de la, sem fim.
                 if at_edge(side, p, dx, dy) {
-                    enter_remote(ratio_of(side, p));
+                    enter_remote(ratio_of(side, p), false);
+                } else if at_edge(side.flip(), p, dx, dy) {
+                    enter_remote(ratio_of(side, p), true);
                 }
             }
             Ctl::Remote => {
@@ -596,28 +628,47 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
                     net::send(&Msg::Button((flags & BUTTON_MASK) as u16, data));
                 }
             }
-            Ctl::Controlled => {}
+            Ctl::Controlled => {
+                // o dono deste PC mexeu no mouse FISICO (movimento injetado nao gera Raw Input):
+                // retoma o controle e avisa o outro PC. Se o cursor ja esta na borda do outro PC,
+                // o mesmo movimento ja passa para la (A -> B enquanto B estava no A).
+                if relative && (dx != 0 || dy != 0) && connected {
+                    release_all_keys();
+                    st(|s| { s.ctl = Ctl::Local; s.armed = true; });
+                    let mut p = POINT::default();
+                    let _ = GetCursorPos(&mut p);
+                    net::send(&Msg::Leave(ratio_of(side, p)));
+                    println!("[controle] mouse deste PC usado: controle de volta aqui");
+                    if at_edge(side, p, dx, dy) {
+                        enter_remote(ratio_of(side, p), false);
+                    } else if at_edge(side.flip(), p, dx, dy) {
+                        enter_remote(ratio_of(side, p), true);
+                    }
+                }
+            }
         }
     }
 }
 
 // ---------------------------------------------------------------- troca de controle
 
-unsafe fn enter_remote(ratio: u16) {
+unsafe fn enter_remote(ratio: u16, far: bool) {
     unsafe {
         // so assume o controle com o outro PC conectado: sem isso, os hooks engoliriam
         // o mouse e o teclado daqui sem ninguem receber.
         if !st(|s| s.connected) {
             return;
         }
+        let origin = monitor_center_at_cursor();
         let hwnd = st(|s| {
+            s.origin = origin;
             s.ctl = Ctl::Remote;
             s.mods = (false, false, false);
             s.pend = (0, 0);
             s.armed = false;
             s.hwnd
         });
-        net::send(&Msg::Enter(ratio));
+        net::send(&if far { Msg::EnterFar(ratio) } else { Msg::Enter(ratio) });
         install_hooks();
         SetTimer(Some(hwnd), 2, 8, None); // descarrega movimentos acumulados
         let name = hk_name(st(|s| s.hk[0]));
@@ -641,9 +692,15 @@ unsafe fn release_local_input() {
 }
 
 unsafe fn leave_remote(ret: Option<u16>) {
+    unsafe { leave_remote_at(ret, false) }
+}
+
+/// far = volta pela borda oposta (fechando o ciclo)
+unsafe fn leave_remote_at(ret: Option<u16>, far: bool) {
     unsafe {
         release_local_input();
         let side = st(|s| { s.ctl = Ctl::Local; s.armed = false; s.side });
+        let side = if far { side.flip() } else { side };
         if let Some(r) = ret {
             let (x, y) = entry_point(side, r);
             let _ = SetCursorPos(x, y);
@@ -677,7 +734,7 @@ unsafe fn switch_pc() {
             Ctl::Local if connected => {
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
-                enter_remote(ratio_of(side, p));
+                enter_remote(ratio_of(side, p), false);
             }
             Ctl::Remote => force_local(),
             Ctl::Controlled => return_to_origin(),
@@ -691,6 +748,92 @@ unsafe fn force_local() {
         if st(|s| s.ctl) == Ctl::Remote {
             net::send(&Msg::Release);
             leave_remote(None);
+            go_home();
+        }
+    }
+}
+
+/// Leva o cursor ao MEIO do monitor de origem e mostra um anel que fecha sobre ele.
+unsafe fn go_home() {
+    unsafe {
+        let (x, y) = st(|s| s.origin);
+        let _ = SetCursorPos(x, y);
+        show_pulse(x, y);
+    }
+}
+
+fn monitor_center_at_cursor() -> (i32, i32) {
+    unsafe {
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let mon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            ((mi.rcMonitor.left + mi.rcMonitor.right) / 2, (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2)
+        } else {
+            (p.x, p.y)
+        }
+    }
+}
+
+// ---- anel animado (feedback visual do retorno)
+const PULSE: i32 = 240;
+
+unsafe fn show_pulse(x: i32, y: i32) {
+    unsafe {
+        let hinst = HINSTANCE(HINST.load(Ordering::SeqCst) as *mut _);
+        let cls = w!("HorusControlPulse");
+        let _ = RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(pulse_proc), hInstance: hinst, lpszClassName: cls,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0), ..Default::default()
+        });
+        if let Ok(w) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls, w!(""), WS_POPUP, x - PULSE / 2, y - PULSE / 2, PULSE, PULSE, None, None, Some(hinst), None,
+        ) {
+            let _ = SetLayeredWindowAttributes(w, COLORREF(0), 0, LWA_COLORKEY);
+            let _ = ShowWindow(w, SW_SHOWNOACTIVATE);
+            SetTimer(Some(w), 1, 25, None);
+        }
+    }
+}
+
+unsafe extern "system" fn pulse_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_TIMER => {
+                let f = GetWindowLongPtrW(h, GWLP_USERDATA) + 1;
+                SetWindowLongPtrW(h, GWLP_USERDATA, f);
+                if f > 26 {
+                    let _ = KillTimer(Some(h), 1);
+                    let _ = DestroyWindow(h);
+                } else {
+                    let _ = InvalidateRect(Some(h), None, true);
+                }
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let f = GetWindowLongPtrW(h, GWLP_USERDATA) as i32;
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                let c = PULSE / 2;
+                // dois aneis fecham em direcao ao cursor; o ultimo quadro deixa so um ponto
+                for k in 0..2 {
+                    let r = (c - 6) - (f + k * 8) * (c - 24) / 26;
+                    if r > 8 {
+                        let pen = CreatePen(PS_SOLID, 6 - k * 2, COLORREF(0x00D2_C800)); // ciano vivo (BGR)
+                        let old = SelectObject(dc, pen.into());
+                        let nb = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                        let _ = Ellipse(dc, c - r, c - r, c + r, c + r);
+                        SelectObject(dc, nb);
+                        SelectObject(dc, old);
+                        let _ = DeleteObject(pen.into());
+                    }
+                }
+                let _ = EndPaint(h, &ps);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(h, m, w, l),
         }
     }
 }
@@ -708,7 +851,7 @@ unsafe fn return_to_origin() {
                 st(|s| s.ctl = Ctl::Local);
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
-                net::send(&Msg::Leave(ratio_of(side, p)));
+                net::send(&Msg::LeaveHome);
                 println!("[controle] controle devolvido ao PC de origem");
             }
             Ctl::Local => {}
@@ -742,12 +885,13 @@ unsafe fn handle_msg(m: Msg) {
                 release_local_input();
                 release_all_keys();
                 st(|s| s.ctl = Ctl::Local);
-                if mode == Mode::Recv && st(|s| s.touching) {
+                if matches!(mode, Mode::Recv | Mode::Dual) && st(|s| s.touching) {
                     st(|s| s.touching = false);
                     inject_touch(POINTER_FLAG_UP);
                 }
             }
-            Msg::Enter(r) if mode == Mode::Link => {
+            Msg::Enter(r) | Msg::EnterFar(r) if mode == Mode::Link => {
+                let far = matches!(m, Msg::EnterFar(_));
                 if st(|s| s.ctl) == Ctl::Remote {
                     // os dois PCs tentaram assumir ao mesmo tempo: desempata.
                     // Quem abriu a conexao cede; o outro continua no controle.
@@ -761,12 +905,18 @@ unsafe fn handle_msg(m: Msg) {
                     }
                 }
                 st(|s| { s.ctl = Ctl::Controlled; s.armed = false; });
-                let (x, y) = entry_point(side, r);
+                let (x, y) = entry_point(if far { side.flip() } else { side }, r);
                 let _ = SetCursorPos(x, y);
             }
-            Msg::Leave(r) if mode == Mode::Link => {
+            Msg::LeaveHome if mode == Mode::Link => {
                 if st(|s| s.ctl) == Ctl::Remote {
-                    leave_remote(Some(r));
+                    leave_remote(None);
+                    go_home();
+                }
+            }
+            Msg::Leave(r) | Msg::LeaveFar(r) if mode == Mode::Link => {
+                if st(|s| s.ctl) == Ctl::Remote {
+                    leave_remote_at(Some(r), matches!(m, Msg::LeaveFar(_)));
                 }
             }
             Msg::Release if mode == Mode::Link => {
@@ -787,6 +937,10 @@ unsafe fn handle_msg(m: Msg) {
                     release_all_keys();
                     st(|s| { s.ctl = Ctl::Local; s.armed = false; });
                     net::send(&Msg::Leave(ratio_of(side, p)));
+                } else if at_edge(side.flip(), p, dx, dy) {
+                    release_all_keys();
+                    st(|s| { s.ctl = Ctl::Local; s.armed = false; });
+                    net::send(&Msg::LeaveFar(ratio_of(side, p)));
                 } else {
                     let (l, t, r, b) = vscreen();
                     let _ = SetCursorPos((p.x + dx).clamp(l, r), (p.y + dy).clamp(t, b));
@@ -801,7 +955,7 @@ unsafe fn handle_msg(m: Msg) {
             Msg::Clip(t) if mode == Mode::Link => {
                 clipboard_set(&t);
             }
-            Msg::M2(f, dx, dy, d) if mode == Mode::Recv => {
+            Msg::M2(f, dx, dy, d) if matches!(mode, Mode::Recv | Mode::Dual) => {
                 apply_mouse2(dx as i32, dy as i32, f as u32, d, true);
             }
             _ => {}
@@ -1009,6 +1163,14 @@ unsafe fn apply_mouse2(dx: i32, dy: i32, flags: u32, data: u16, relative: bool) 
 
 unsafe fn toggle_sending(hwnd: HWND) {
     unsafe {
+        if st(|s| s.mode) == Mode::Dual {
+            let on = st(|s| { s.sending = !s.sending; s.sending });
+            if !on {
+                net::send(&Msg::M2(RI_MOUSE_LEFT_BUTTON_UP as u16, 0, 0, 0));
+            }
+            println!("{}", if on { "Envio LIGADO: seu mouse aparece no outro PC." } else { "Envio DESLIGADO: seu mouse nao aparece mais no outro PC." });
+            return;
+        }
         if !st(|s| s.sending) {
             if reg_mouse(hwnd, 2).is_ok() {
                 st(|s| s.sending = true);

@@ -24,6 +24,9 @@ const SEND_QUEUE: usize = 4096;
 pub enum Msg {
     Hello(u8),            // lado configurado na ponta (0=esq 1=dir 2=cima 3=baixo)
     Enter(u16),           // o controle entrou neste PC (posicao 0..65535 na borda)
+    LeaveHome,            // atalho de voltar: o PC de origem recebe o cursor no meio do monitor
+    EnterFar(u16),        // entrou pela borda oposta (fecha o ciclo)
+    LeaveFar(u16),        // saiu pela borda oposta
     Leave(u16),           // o controle voltou para o PC de origem
     Release,              // solta teclas e volta ao estado local
     Move(i16, i16),       // deslocamento do mouse
@@ -50,6 +53,9 @@ impl Msg {
             Msg::Key(vk, sc, fl) => { v.push(7); v.extend(vk.to_le_bytes()); v.extend(sc.to_le_bytes()); v.push(*fl); }
             Msg::Clip(t) => { v.push(8); v.extend(t.as_bytes()); }
             Msg::Ping => v.push(10),
+            Msg::LeaveHome => v.push(13),
+            Msg::EnterFar(r) => { v.push(11); v.extend(r.to_le_bytes()); }
+            Msg::LeaveFar(r) => { v.push(12); v.extend(r.to_le_bytes()); }
             Msg::M2(f, x, y, d) => {
                 v.push(9);
                 v.extend(f.to_le_bytes()); v.extend(x.to_le_bytes());
@@ -74,6 +80,9 @@ impl Msg {
             8 => Msg::Clip(String::from_utf8_lossy(&b[1..]).into_owned()),
             9 => Msg::M2(u16at(1)?, i16at(3)?, i16at(5)?, u16at(7)?),
             10 => Msg::Ping,
+            13 => Msg::LeaveHome,
+            11 => Msg::EnterFar(u16at(1)?),
+            12 => Msg::LeaveFar(u16at(1)?),
             _ => return None,
         })
     }
