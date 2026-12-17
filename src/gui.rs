@@ -74,7 +74,7 @@ pub fn gui_main() -> Result<()> {
             hCursor: LoadCursorW(None, IDC_ARROW)?, hIcon: LoadIconW(None, IDI_APPLICATION)?, ..Default::default()
         });
 
-        let (w, h) = (sc(480), sc(720));
+        let (w, h) = (sc(480), sc(762));
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0), w!("HorusGui"), w!("Horus-control"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -113,41 +113,134 @@ unsafe fn mk(hwnd: HWND, class: PCWSTR, text: &str, style: u32, ex: u32, x: i32,
     }
 }
 
+/// espaco no topo para as abas (Conexao / Atalhos)
+const TOP: i32 = 40;
+const ID_TAB: i32 = 120;
+// aba Atalhos: 301..=304 caixas de tecla, 311..=314 rotulos, 320 restaurar, 321 notas, 322 titulo
+const ID_HK0: i32 = 301;
+const ID_HK_RESET: i32 = 320;
+
+/// como mk(), mas abaixo da barra de abas
+unsafe fn mkc(hwnd: HWND, class: PCWSTR, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32, h: i32, id: i32) -> HWND {
+    unsafe { mk(hwnd, class, text, style, ex, x, y + TOP, w, h, id) }
+}
+
+fn hk_to_ctl(h: HWND, i: usize, hk: crate::engine::Hk) {
+    unsafe {
+        if let Ok(c) = GetDlgItem(Some(h), ID_HK0 + i as i32) {
+            // HKM_SETHOTKEY: byte baixo = tecla, byte alto = modificadores
+            // teclas "estendidas" (Insert, Home, setas...) precisam do bit EXT, senao o controle mostra a tecla do teclado numerico
+            let ext = if matches!(hk.vk, 0x21..=0x28 | 0x2D | 0x2E) { 8 } else { 0 };
+            SendMessageW(c, 0x0401, Some(WPARAM((((hk.mods & 7) | ext) << 8 | (hk.vk & 0xFF)) as usize)), None);
+        }
+    }
+}
+
+fn hk_from_ctl(h: HWND, i: usize) -> crate::engine::Hk {
+    unsafe {
+        let c = GetDlgItem(Some(h), ID_HK0 + i as i32).unwrap();
+        let v = SendMessageW(c, 0x0402, None, None).0 as u32; // HKM_GETHOTKEY
+        crate::engine::Hk { mods: (v >> 8) & 7, vk: v & 0xFF }
+    }
+}
+
+/// ids de todos os controles filhos
+unsafe fn all_ids(h: HWND) -> Vec<(i32, HWND)> {
+    unsafe {
+        let mut v: Vec<(i32, HWND)> = Vec::new();
+        let _ = EnumChildWindows(Some(h), Some(collect_child), LPARAM(&mut v as *mut _ as isize));
+        v
+    }
+}
+
+unsafe extern "system" fn collect_child(c: HWND, l: LPARAM) -> BOOL {
+    unsafe {
+        let v = &mut *(l.0 as *mut Vec<(i32, HWND)>);
+        v.push((GetDlgCtrlID(c), c));
+        BOOL(1)
+    }
+}
+
+/// Aba 0 = Conexao, 1 = Atalhos. Mostra so os controles da aba (o resto fica sempre visivel).
+unsafe fn show_tab(h: HWND, tab: i32) {
+    unsafe {
+        for (id, c) in all_ids(h) {
+            let hk_tab = (300..=330).contains(&id);
+            let always = matches!(id, ID_TAB | ID_STATUS | ID_LOG | ID_START | ID_EXIT | ID_AUTO);
+            if !always {
+                let _ = ShowWindow(c, if hk_tab == (tab == 1) { SW_SHOW } else { SW_HIDE });
+            }
+        }
+    }
+}
+
 unsafe fn create_controls(hwnd: HWND) {
     unsafe {
         let tab = WS_TABSTOP.0;
-        mk(hwnd, w!("STATIC"), "Modo", 0, 0, 20, 20, 90, 22, 0);
-        let mode = mk(hwnd, w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | tab, 0, 140, 16, 310, 200, ID_MODE);
+        let _ = windows::Win32::UI::Controls::InitCommonControlsEx(&windows::Win32::UI::Controls::INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<windows::Win32::UI::Controls::INITCOMMONCONTROLSEX>() as u32,
+            dwICC: windows::Win32::UI::Controls::ICC_HOTKEY_CLASS | windows::Win32::UI::Controls::ICC_TAB_CLASSES,
+        });
+
+        // barra de abas (so os cabecalhos)
+        let tc = mk(hwnd, w!("SysTabControl32"), "", tab | WS_CLIPSIBLINGS.0, 0, 20, 6, 430, 30, ID_TAB);
+        for (i, name) in ["Conexao", "Atalhos"].iter().enumerate() {
+            let mut txt: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let item = windows::Win32::UI::Controls::TCITEMW {
+                mask: windows::Win32::UI::Controls::TCIF_TEXT,
+                pszText: PWSTR(txt.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(tc, 0x133E, Some(WPARAM(i)), Some(LPARAM(&item as *const _ as isize))); // TCM_INSERTITEMW
+        }
+
+        // ---- aba Atalhos
+        mk(hwnd, w!("STATIC"), "Clique numa caixa e aperte as teclas desejadas.", 0, 0, 20, TOP + 4, 430, 22, 322);
+        let names = ["Voltar ao PC de origem", "Alternar entre os 2 PCs", "Sair do programa", "Enviar mouse 2 (liga/desliga)"];
+        for (i, n) in names.iter().enumerate() {
+            let y = TOP + 40 + i as i32 * 44;
+            mk(hwnd, w!("STATIC"), n, 0, 0, 20, y + 4, 215, 22, 311 + i as i32);
+            mk(hwnd, w!("msctls_hotkey32"), "", tab | WS_BORDER.0, 0, 240, y, 210, 26, ID_HK0 + i as i32);
+            hk_to_ctl(hwnd, i, crate::engine::DEFAULT_HK[i]);
+        }
+        mk(hwnd, w!("BUTTON"), "Restaurar padrao", BS_PUSHBUTTON as u32 | tab, 0, 20, TOP + 224, 200, 32, ID_HK_RESET);
+        mk(hwnd, w!("STATIC"),
+            "Vale ao Parar e Iniciar de novo.\r\nUse Ctrl ou Alt junto, para nao atrapalhar a digitacao.\r\nEmergencia: Ctrl+Alt+End sempre devolve o controle.\r\nEnviar mouse 2 so vale no modo Enviar.",
+            0, 0, 20, TOP + 268, 430, 96, 321);
+
+        mkc(hwnd, w!("STATIC"), "Modo", 0, 0, 20, 20, 90, 22, 0);
+        let mode = mkc(hwnd, w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | tab, 0, 140, 16, 310, 200, ID_MODE);
         for t in ["Vai e volta: teclado + mouse nos 2 PCs", "Receber mouse 2 (este PC tem o monitor)", "Enviar mouse 2 (este PC tem o mouse)", "2 mouses neste PC (mesma tela)"] {
             SendMessageW(mode, CB_ADDSTRING, None, Some(LPARAM(HSTRING::from(t).as_ptr() as isize)));
         }
         SendMessageW(mode, CB_SETCURSEL, Some(WPARAM(0)), None);
 
-        mk(hwnd, w!("STATIC"), "IP do outro PC", 0, 0, 20, 58, 100, 22, ID_LBL_IP);
-        mk(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL as u32 | WS_BORDER.0 | tab, 0, 140, 54, 190, 26, ID_IP);
-        mk(hwnd, w!("STATIC"), "(opcional)", 0, 0, 338, 58, 130, 22, 0);
+        mkc(hwnd, w!("STATIC"), "IP do outro PC", 0, 0, 20, 58, 100, 22, ID_LBL_IP);
+        mkc(hwnd, w!("EDIT"), "", ES_AUTOHSCROLL as u32 | WS_BORDER.0 | tab, 0, 140, 54, 190, 26, ID_IP);
+        mkc(hwnd, w!("STATIC"), "(opcional)", 0, 0, 338, 58, 130, 22, 0);
 
-        mk(hwnd, w!("STATIC"), "Porta", 0, 0, 20, 96, 90, 22, 0);
-        mk(hwnd, w!("EDIT"), "7777", ES_NUMBER as u32 | WS_BORDER.0 | tab, 0, 140, 92, 80, 26, ID_PORT);
+        mkc(hwnd, w!("STATIC"), "Porta", 0, 0, 20, 96, 90, 22, 0);
+        mkc(hwnd, w!("EDIT"), "7777", ES_NUMBER as u32 | WS_BORDER.0 | tab, 0, 140, 92, 80, 26, ID_PORT);
 
-        mk(hwnd, w!("STATIC"), "Senha", 0, 0, 20, 134, 90, 22, ID_LBL_PASS);
-        mk(hwnd, w!("STATIC"), "(opcional)", 0, 0, 338, 134, 120, 22, ID_LBL_PASS2);
-        mk(hwnd, w!("EDIT"), "", ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32 | WS_BORDER.0 | tab, 0, 140, 130, 190, 26, ID_PASS);
+        mkc(hwnd, w!("STATIC"), "Senha", 0, 0, 20, 134, 90, 22, ID_LBL_PASS);
+        mkc(hwnd, w!("STATIC"), "(opcional)", 0, 0, 338, 134, 120, 22, ID_LBL_PASS2);
+        mkc(hwnd, w!("EDIT"), "", ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32 | WS_BORDER.0 | tab, 0, 140, 130, 190, 26, ID_PASS);
 
-        mk(hwnd, w!("STATIC"), "Onde fica o outro PC? (clique no lado)", 0, 0, 20, 172, 430, 22, ID_LBL_SIDE);
-        mk(hwnd, w!("HorusLayout"), "", 0, 0, 20, 196, 430, 190, ID_CANVAS);
+        mkc(hwnd, w!("STATIC"), "Onde fica o outro PC? (clique no lado)", 0, 0, 20, 172, 430, 22, ID_LBL_SIDE);
+        mkc(hwnd, w!("HorusLayout"), "", 0, 0, 20, 196, 430, 190, ID_CANVAS);
 
-        mk(hwnd, w!("BUTTON"), "Iniciar junto com o Windows", BS_AUTOCHECKBOX as u32 | tab, 0, 20, 396, 300, 24, ID_AUTO);
-        mk(hwnd, w!("BUTTON"), "Iniciar", BS_DEFPUSHBUTTON as u32 | tab, 0, 20, 430, 200, 38, ID_START);
-        mk(hwnd, w!("BUTTON"), "Sair do programa", BS_PUSHBUTTON as u32 | tab, 0, 240, 430, 210, 38, ID_EXIT);
+        mkc(hwnd, w!("BUTTON"), "Iniciar junto com o Windows", BS_AUTOCHECKBOX as u32 | tab, 0, 20, 396, 300, 24, ID_AUTO);
+        mkc(hwnd, w!("BUTTON"), "Iniciar", BS_DEFPUSHBUTTON as u32 | tab, 0, 20, 430, 200, 38, ID_START);
+        mkc(hwnd, w!("BUTTON"), "Sair do programa", BS_PUSHBUTTON as u32 | tab, 0, 240, 430, 210, 38, ID_EXIT);
 
-        mk(hwnd, w!("HorusBanner"), "", 0, 0, 20, 476, 430, 92, ID_STATUS);
-        mk(hwnd, w!("EDIT"), "", ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL.0 | WS_BORDER.0, 0, 20, 576, 430, 80, ID_LOG);
+        mkc(hwnd, w!("HorusBanner"), "", 0, 0, 20, 476, 430, 92, ID_STATUS);
+        mkc(hwnd, w!("EDIT"), "", ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL.0 | WS_BORDER.0, 0, 20, 576, 430, 80, ID_LOG);
 
         // fonte moderna em todos os controles
         let font = CreateFontW(-sc(16), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
         let _ = EnumChildWindows(Some(hwnd), Some(set_font), LPARAM(font.0 as isize));
+        show_tab(hwnd, 0);
         let _ = SetFocus(Some(mode));
     }
 }
@@ -179,11 +272,25 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     ID_START => toggle_engine(h),
                     ID_EXIT => quit(h),
                     ID_MODE if code == CBN_SELCHANGE => update_mode_ui(h),
+                    ID_HK_RESET => {
+                        for i in 0..4 {
+                            hk_to_ctl(h, i, crate::engine::DEFAULT_HK[i]);
+                        }
+                    }
                     ID_AUTO => set_autostart(is_checked(h, ID_AUTO)),
                     x if x as usize == IDM_OPEN => show_window(h),
                     x if x as usize == IDM_TOGGLE => toggle_engine(h),
                     x if x as usize == IDM_QUIT => quit(h),
                     _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_NOTIFY => {
+                let nm = &*(l.0 as *const windows::Win32::UI::Controls::NMHDR);
+                // TCN_SELCHANGE = -551
+                if nm.idFrom == ID_TAB as usize && nm.code == (-551i32) as u32 {
+                    let sel = SendMessageW(GetDlgItem(Some(h), ID_TAB).unwrap(), 0x130B, None, None).0 as i32; // TCM_GETCURSEL
+                    show_tab(h, sel);
                 }
                 LRESULT(0)
             }
@@ -392,6 +499,15 @@ unsafe fn start_engine(h: HWND) {
             set_banner(h, 3, "Neste modo e preciso informar o IP do outro PC (rode ipconfig nele e use o IPv4).");
             return;
         }
+        let hks: Vec<_> = (0..4).map(|i| hk_from_ctl(h, i)).collect();
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                if hks[i] == hks[j] && hks[i].vk != 0 {
+                    set_banner(h, 3, &format!("Dois atalhos estao iguais ({}). Mude um deles na aba Atalhos.", crate::engine::hk_name(hks[i])));
+                    return;
+                }
+            }
+        }
         let port = if port.is_empty() { "7777".to_string() } else { port };
         let side = ["left", "right", "top", "bottom"][SIDE.load(Ordering::SeqCst) as usize % 4];
         let args: Vec<String> = match mode {
@@ -474,7 +590,8 @@ unsafe fn on_engine_line(h: HWND, line: &str) {
         } else if let Some(aviso) = line.strip_prefix("[aviso] Conectado, mas") {
             set_banner(h, 1, &format!("Conectado, mas{aviso}"));
         } else if line.contains("controlando o OUTRO PC") {
-            set_banner(h, 4, "Controlando o OUTRO PC. Para voltar: Ctrl+Alt+Pause (ou Ctrl+Alt+End)");
+            let volta = line.split("Volte com: ").nth(1).unwrap_or("Ctrl+Alt+End");
+            set_banner(h, 4, &format!("Controlando o OUTRO PC. Para voltar: {volta}"));
         } else if line.contains("controle de volta") || line.contains("controle devolvido") {
             set_banner(h, 2, "CONECTADO. O controle esta neste PC");
         } else if line.contains("desconectado") {
@@ -685,6 +802,8 @@ fn config_path() -> std::path::PathBuf {
     std::path::Path::new(&base).join("horus-control").join("config.ini")
 }
 
+const HK_KEYS: [&str; 4] = ["hk_ret", "hk_switch", "hk_quit", "hk_send"];
+
 fn save_config(h: HWND) {
     let p = config_path();
     if let Some(d) = p.parent() {
@@ -695,6 +814,11 @@ fn save_config(h: HWND) {
         mode_index(h), get_text(h, ID_IP), get_text(h, ID_PORT), get_text(h, ID_PASS),
         SIDE.load(Ordering::SeqCst), is_checked(h, ID_AUTO) as u8
     );
+    let mut txt = txt;
+    for (i, key) in HK_KEYS.iter().enumerate() {
+        let hk = hk_from_ctl(h, i);
+        txt += &format!("{key}={}:{}\n", hk.mods, hk.vk);
+    }
     let _ = std::fs::write(p, txt);
 }
 
@@ -717,7 +841,17 @@ fn load_config(h: HWND) -> String {
                 "auto" => {
                     SendMessageW(GetDlgItem(Some(h), ID_AUTO).unwrap(), BM_SETCHECK, Some(WPARAM((v == "1") as usize)), None);
                 }
-                _ => {}
+                other => {
+                    if let Some(i) = HK_KEYS.iter().position(|x| *x == other) {
+                        if let Some((m, vk)) = v.split_once(':') {
+                            if let (Ok(m), Ok(vk)) = (m.parse::<u32>(), vk.parse::<u32>()) {
+                                if vk != 0 {
+                                    hk_to_ctl(h, i, crate::engine::Hk { mods: m & 7, vk });
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

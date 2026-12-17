@@ -62,11 +62,96 @@ struct State {
     ctl: Ctl,
     side: Side,
     connected: bool,
-    mods: (bool, bool),
+    mods: (bool, bool, bool), // ctrl, alt, shift (segurados agora, so para o hook)
     pressed: Vec<(u16, u16, u8)>,
     mouse_hook: Option<HHOOK>,
     kb_hook: Option<HHOOK>,
     last_seq: u32,
+    // a troca pela borda so vale depois de o cursor se afastar da borda
+    // (evita trocar sozinho assim que conecta, com o cursor encostado)
+    armed: bool,
+    // movimento do mouse acumulado para mandar em lotes (menos pacotes)
+    pend: (i32, i32),
+    last_flush: std::time::Instant,
+    hk: [Hk; 4], // atalhos: voltar, alternar, sair, enviar-mouse
+}
+
+/// Atalho: mods = 1 shift, 2 ctrl, 4 alt (mesmo formato do controle de atalho do Windows).
+#[derive(Clone, Copy, PartialEq)]
+pub struct Hk {
+    pub mods: u32,
+    pub vk: u32,
+}
+
+/// Padroes: voltar = Ctrl+Alt+Pause, alternar = Ctrl+Alt+Insert, sair = Ctrl+Alt+Q, enviar = Ctrl+Alt+M.
+pub const DEFAULT_HK: [Hk; 4] = [
+    Hk { mods: 6, vk: 0x13 },
+    Hk { mods: 6, vk: 0x2D },
+    Hk { mods: 6, vk: 0x51 },
+    Hk { mods: 6, vk: 0x4D },
+];
+const HK_KEYS: [&str; 4] = ["hk_ret", "hk_switch", "hk_quit", "hk_send"];
+
+fn config_file() -> std::path::PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    std::path::Path::new(&base).join("horus-control").join("config.ini")
+}
+
+/// Le os atalhos do config.ini (a mesma configuracao da janela); o que faltar usa o padrao.
+fn load_hotkeys() -> [Hk; 4] {
+    let mut hk = DEFAULT_HK;
+    if let Ok(txt) = std::fs::read_to_string(config_file()) {
+        for line in txt.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some(i) = HK_KEYS.iter().position(|x| *x == k) else { continue };
+            let Some((m, vk)) = v.trim().split_once(':') else { continue };
+            if let (Ok(m), Ok(vk)) = (m.parse::<u32>(), vk.parse::<u32>()) {
+                if vk != 0 {
+                    hk[i] = Hk { mods: m & 7, vk };
+                }
+            }
+        }
+    }
+    hk
+}
+
+pub fn hk_name(h: Hk) -> String {
+    let mut s = String::new();
+    if h.mods & 2 != 0 { s += "Ctrl+"; }
+    if h.mods & 4 != 0 { s += "Alt+"; }
+    if h.mods & 1 != 0 { s += "Shift+"; }
+    let key = match h.vk {
+        0x13 => "Pause".to_string(),
+        0x03 => "Break".to_string(),
+        0x23 => "End".to_string(),
+        0x24 => "Home".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x21 => "PageUp".to_string(),
+        0x22 => "PageDown".to_string(),
+        0x25 => "Esquerda".to_string(),
+        0x26 => "Cima".to_string(),
+        0x27 => "Direita".to_string(),
+        0x28 => "Baixo".to_string(),
+        0x20 => "Espaco".to_string(),
+        0x70..=0x87 => format!("F{}", h.vk - 0x6F),
+        0x30..=0x39 | 0x41..=0x5A => (h.vk as u8 as char).to_string(),
+        v => format!("tecla {v:#x}"),
+    };
+    s + &key
+}
+
+fn to_mod(m: u32) -> HOT_KEY_MODIFIERS {
+    let mut r = HOT_KEY_MODIFIERS(0);
+    if m & 1 != 0 { r |= MOD_SHIFT; }
+    if m & 2 != 0 { r |= MOD_CONTROL; }
+    if m & 4 != 0 { r |= MOD_ALT; }
+    r
+}
+
+/// Pause e Ctrl+Break sao a mesma tecla fisica; o Windows as entrega com codigos diferentes.
+fn same_key(a: u32, b: u32) -> bool {
+    a == b || (matches!(a, 0x13 | 0x03) && matches!(b, 0x13 | 0x03))
 }
 
 thread_local! {
@@ -74,8 +159,9 @@ thread_local! {
         mode: Mode::Local, hwnd: HWND::default(), overlay: HWND::default(),
         mouse2: None, pos2: (400, 400), touch_ok: false, touching: false, screen: (1920, 1080),
         sending: false,
-        ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false),
+        ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
+        armed: false, pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -172,37 +258,57 @@ pub fn engine_main() -> Result<()> {
             s.mode = mode; s.hwnd = hwnd; s.overlay = overlay; s.touch_ok = touch_ok;
             s.screen = (sw, sh); s.pos2 = (sw / 2, sh / 2); s.side = side;
         });
-        if RegisterHotKey(Some(hwnd), 1, MOD_CONTROL | MOD_ALT, 'Q' as u32).is_err() { println!("[aviso] Ctrl+Alt+Q ja esta em uso por outro programa"); }
+        // atalhos (configuraveis pela aba "Atalhos" da janela; lidos do config.ini)
+        let hk = load_hotkeys();
+        st(|s| s.hk = hk);
+        let (k_ret, k_switch, k_quit, k_send) = (hk[0], hk[1], hk[2], hk[3]);
+        if RegisterHotKey(Some(hwnd), 1, to_mod(k_quit.mods), k_quit.vk).is_err() {
+            println!("[aviso] {} (sair) ja esta em uso por outro programa", hk_name(k_quit));
+        }
 
         match mode {
             Mode::Local => {
                 reg_mouse(hwnd, 2)?;
                 println!("Horus-control (local). Toque simulado: {}", if touch_ok { "OK" } else { "indisponivel" });
-                println!("Aperte o BOTAO DO MEIO no mouse que sera o MOUSE 2. Sair: Ctrl+Alt+Q");
+                println!("Aperte o BOTAO DO MEIO no mouse que sera o MOUSE 2. Sair: {}", hk_name(k_quit));
             }
             Mode::Recv => {
                 let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
                 move_overlay();
                 net::start(None, port, &pass, 255, wake);
                 println!("Receptor (mouse 2 pela rede). Toque simulado: {}", if touch_ok { "OK" } else { "indisponivel" });
-                println!("Seu mouse normal continua funcionando. Sair: Ctrl+Alt+Q");
+                println!("Seu mouse normal continua funcionando. Sair: {}", hk_name(k_quit));
             }
             Mode::Send => {
-                RegisterHotKey(Some(hwnd), 2, MOD_CONTROL | MOD_ALT, 'M' as u32)?;
+                if RegisterHotKey(Some(hwnd), 2, to_mod(k_send.mods), k_send.vk).is_err() {
+                    println!("[aviso] {} (ligar/desligar envio) ja esta em uso por outro programa", hk_name(k_send));
+                }
                 net::start(conn.clone(), port, &pass, 255, wake);
-                println!("Emissor. Ctrl+Alt+M liga/desliga o envio do mouse. Sair: Ctrl+Alt+Q");
+                println!("Emissor. {} liga/desliga o envio do mouse. Sair: {}", hk_name(k_send), hk_name(k_quit));
             }
             Mode::Link => {
                 reg_mouse(hwnd, 1)?; // so observa; nao mexe no mouse local
                 SetTimer(Some(hwnd), 1, 400, None);
                 st(|s| s.last_seq = GetClipboardSequenceNumber());
                 net::start(conn.clone(), port, &pass, side.id(), wake);
-                // Ctrl+Alt+Pause/Break: volta o cursor para o PC de origem (vale nos dois PCs)
-                let _ = RegisterHotKey(Some(hwnd), 3, MOD_CONTROL | MOD_ALT, 0x13); // VK_PAUSE
-                let _ = RegisterHotKey(Some(hwnd), 4, MOD_CONTROL | MOD_ALT, 0x03); // VK_CANCEL (Ctrl+Break)
-                println!("Link: o outro PC fica no lado {}. Ctrl+Alt+Pause (ou Ctrl+Alt+End) devolve o controle; Ctrl+Alt+Q sai.", args[4]);
+                // voltar ao PC de origem (vale nos dois PCs). Pause e Ctrl+Break chegam com codigos diferentes.
+                let _ = RegisterHotKey(Some(hwnd), 3, to_mod(k_ret.mods), k_ret.vk);
+                if matches!(k_ret.vk, 0x13 | 0x03) {
+                    let other = if k_ret.vk == 0x13 { 0x03 } else { 0x13 };
+                    let _ = RegisterHotKey(Some(hwnd), 4, to_mod(k_ret.mods), other);
+                }
+                let _ = RegisterHotKey(Some(hwnd), 5, to_mod(k_switch.mods), k_switch.vk);
+                println!(
+                    "Link: o outro PC fica no lado {}. Voltar ao PC de origem: {} (ou Ctrl+Alt+End). Alternar de PC: {}. Sair: {}.",
+                    args[4], hk_name(k_ret), hk_name(k_switch), hk_name(k_quit)
+                );
             }
         }
+        // vigia: se a thread principal travar (e deixar o mouse/teclado presos nos hooks),
+        // encerra o processo, e o Windows solta tudo.
+        tick();
+        SetTimer(Some(hwnd), 3, 250, None);
+        std::thread::spawn(watchdog);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -217,6 +323,32 @@ pub fn engine_main() -> Result<()> {
 }
 
 // ---------------------------------------------------------------- janelas
+
+// ---------------------------------------------------------------- vigia (anti-travamento)
+
+static LAST_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn tick() {
+    LAST_TICK.store(now_ms(), Ordering::Relaxed);
+}
+
+fn watchdog() {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let last = LAST_TICK.load(Ordering::Relaxed);
+        if last != 0 && now_ms().saturating_sub(last) > 5000 {
+            println!("[erro] O programa travou por mais de 5s. Encerrando para liberar o mouse e o teclado.");
+            std::process::exit(3);
+        }
+    }
+}
 
 unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
@@ -244,20 +376,21 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
     unsafe {
         match m {
             WM_INPUT => {
+                tick();
                 on_raw_input(HRAWINPUT(l.0 as _));
                 DefWindowProcW(h, m, w, l)
             }
             WM_HOTKEY => {
-                if w.0 == 2 {
-                    toggle_sending(h);
-                } else if w.0 == 3 || w.0 == 4 {
-                    return_to_origin();
-                } else {
-                    PostQuitMessage(0);
+                match w.0 {
+                    2 => toggle_sending(h),
+                    3 | 4 => return_to_origin(),
+                    5 => switch_pc(),
+                    _ => PostQuitMessage(0),
                 }
                 LRESULT(0)
             }
             WM_NET => {
+                tick();
                 for m in net::drain() {
                     handle_msg(m);
                 }
@@ -268,7 +401,11 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                 LRESULT(0)
             }
             WM_TIMER => {
-                clipboard_tick(h);
+                match w.0 {
+                    1 => clipboard_tick(h),
+                    2 => flush_move(),
+                    _ => tick(),
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(h, m, w, l),
@@ -295,6 +432,18 @@ fn at_edge(side: Side, p: POINT, dx: i32, dy: i32) -> bool {
         Side::Left => p.x <= l && dx < 0,
         Side::Top => p.y <= t && dy < 0,
         Side::Bottom => p.y >= b && dy > 0,
+    }
+}
+
+/// true se o cursor esta a mais de 40 px da borda por onde se troca de PC
+fn far_from_edge(side: Side, p: POINT) -> bool {
+    let (l, t, r, b) = vscreen();
+    let m = 40;
+    match side {
+        Side::Right => p.x < r - m,
+        Side::Left => p.x > l + m,
+        Side::Top => p.y > t + m,
+        Side::Bottom => p.y < b - m,
     }
 }
 
@@ -417,17 +566,33 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
                 }
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
+                // "armar": so vale a troca depois de o cursor se afastar da borda.
+                // Assim, cursor ja encostado na borda quando conecta (ou logo apos
+                // voltar) nao dispara a troca sozinho.
+                if !st(|s| s.armed) {
+                    if far_from_edge(side, p) {
+                        st(|s| s.armed = true);
+                    }
+                    return;
+                }
                 if at_edge(side, p, dx, dy) {
                     enter_remote(ratio_of(side, p));
                 }
             }
             Ctl::Remote => {
                 if relative && (dx != 0 || dy != 0) {
-                    let cx = dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                    let cy = dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                    net::send(&Msg::Move(cx, cy));
+                    // acumula e manda em lotes de ~4 ms (um mouse de 1000 Hz nao vira 1000 pacotes/s)
+                    let due = st(|s| {
+                        s.pend.0 += dx;
+                        s.pend.1 += dy;
+                        s.last_flush.elapsed() >= std::time::Duration::from_millis(4)
+                    });
+                    if due {
+                        flush_move();
+                    }
                 }
                 if flags & BUTTON_MASK != 0 {
+                    flush_move(); // o clique tem que chegar depois do movimento
                     net::send(&Msg::Button((flags & BUTTON_MASK) as u16, data));
                 }
             }
@@ -440,22 +605,84 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
 
 unsafe fn enter_remote(ratio: u16) {
     unsafe {
-        st(|s| { s.ctl = Ctl::Remote; s.mods = (false, false); });
+        // so assume o controle com o outro PC conectado: sem isso, os hooks engoliriam
+        // o mouse e o teclado daqui sem ninguem receber.
+        if !st(|s| s.connected) {
+            return;
+        }
+        let hwnd = st(|s| {
+            s.ctl = Ctl::Remote;
+            s.mods = (false, false, false);
+            s.pend = (0, 0);
+            s.armed = false;
+            s.hwnd
+        });
         net::send(&Msg::Enter(ratio));
         install_hooks();
-        println!("[controle] agora controlando o OUTRO PC");
+        SetTimer(Some(hwnd), 2, 8, None); // descarrega movimentos acumulados
+        let name = hk_name(st(|s| s.hk[0]));
+        println!("[controle] agora controlando o OUTRO PC. Volte com: {name}");
+    }
+}
+
+/// Tira os hooks e solta qualquer estado de "controlando o outro PC". Pode ser chamada
+/// a qualquer momento (e mais de uma vez): e a rede de seguranca para nunca deixar
+/// o mouse e o teclado deste PC presos.
+unsafe fn release_local_input() {
+    unsafe {
+        remove_hooks();
+        let hwnd = st(|s| {
+            s.pend = (0, 0);
+            s.mods = (false, false, false);
+            s.hwnd
+        });
+        let _ = KillTimer(Some(hwnd), 2);
     }
 }
 
 unsafe fn leave_remote(ret: Option<u16>) {
     unsafe {
-        remove_hooks();
-        let side = st(|s| { s.ctl = Ctl::Local; s.side });
+        release_local_input();
+        let side = st(|s| { s.ctl = Ctl::Local; s.armed = false; s.side });
         if let Some(r) = ret {
             let (x, y) = entry_point(side, r);
             let _ = SetCursorPos(x, y);
         }
         println!("[controle] controle de volta neste PC");
+    }
+}
+
+/// Manda o movimento acumulado do mouse (varios eventos viram um pacote so).
+unsafe fn flush_move() {
+    unsafe {
+        let (dx, dy) = st(|s| {
+            let p = s.pend;
+            s.pend = (0, 0);
+            s.last_flush = std::time::Instant::now();
+            p
+        });
+        if dx != 0 || dy != 0 {
+            let cx = dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let cy = dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            net::send(&Msg::Move(cx, cy));
+        }
+    }
+}
+
+/// Atalho "alternar": passa o controle para o outro PC ou traz de volta, sem precisar da borda.
+unsafe fn switch_pc() {
+    unsafe {
+        let (ctl, side, connected) = st(|s| (s.ctl, s.side, s.connected));
+        match ctl {
+            Ctl::Local if connected => {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                enter_remote(ratio_of(side, p));
+            }
+            Ctl::Remote => force_local(),
+            Ctl::Controlled => return_to_origin(),
+            _ => {}
+        }
     }
 }
 
@@ -508,20 +735,32 @@ unsafe fn handle_msg(m: Msg) {
                 }
             }
             Msg::Disconnected => {
-                st(|s| s.connected = false);
+                st(|s| { s.connected = false; s.armed = false; });
                 println!("[rede] desconectado");
-                if st(|s| s.ctl) == Ctl::Remote {
-                    leave_remote(None);
-                }
+                // SEMPRE solta o mouse e o teclado locais, em qualquer estado
+                // (antes so soltava no estado "controlando", e o outro estado deixava os hooks presos)
+                release_local_input();
                 release_all_keys();
-                st(|s| if s.ctl == Ctl::Controlled { s.ctl = Ctl::Local });
+                st(|s| s.ctl = Ctl::Local);
                 if mode == Mode::Recv && st(|s| s.touching) {
                     st(|s| s.touching = false);
                     inject_touch(POINTER_FLAG_UP);
                 }
             }
             Msg::Enter(r) if mode == Mode::Link => {
-                st(|s| s.ctl = Ctl::Controlled);
+                if st(|s| s.ctl) == Ctl::Remote {
+                    // os dois PCs tentaram assumir ao mesmo tempo: desempata.
+                    // Quem abriu a conexao cede; o outro continua no controle.
+                    if net::IS_CONNECTOR.load(Ordering::SeqCst) {
+                        println!("[controle] os dois PCs tentaram assumir juntos; este cedeu.");
+                        leave_remote(None);
+                    } else {
+                        println!("[controle] os dois PCs tentaram assumir juntos; este continua no controle.");
+                        net::send(&Msg::Release); // pede ao outro que solte
+                        return;
+                    }
+                }
+                st(|s| { s.ctl = Ctl::Controlled; s.armed = false; });
                 let (x, y) = entry_point(side, r);
                 let _ = SetCursorPos(x, y);
             }
@@ -532,7 +771,13 @@ unsafe fn handle_msg(m: Msg) {
             }
             Msg::Release if mode == Mode::Link => {
                 release_all_keys();
-                st(|s| if s.ctl == Ctl::Controlled { s.ctl = Ctl::Local });
+                // o outro PC mandou soltar: se este estava controlando, para; se estava
+                // sendo controlado, volta ao normal
+                if st(|s| s.ctl) == Ctl::Remote {
+                    leave_remote(None);
+                } else {
+                    st(|s| if s.ctl == Ctl::Controlled { s.ctl = Ctl::Local });
+                }
             }
             Msg::Move(dx, dy) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {
                 let (dx, dy) = (dx as i32, dy as i32);
@@ -540,7 +785,7 @@ unsafe fn handle_msg(m: Msg) {
                 let _ = GetCursorPos(&mut p);
                 if at_edge(side, p, dx, dy) {
                     release_all_keys();
-                    st(|s| s.ctl = Ctl::Local);
+                    st(|s| { s.ctl = Ctl::Local; s.armed = false; });
                     net::send(&Msg::Leave(ratio_of(side, p)));
                 } else {
                     let (l, t, r, b) = vscreen();
@@ -604,22 +849,28 @@ unsafe extern "system" fn kb_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let up = fl & 0x80 != 0;
                 let ext = fl & 0x01 != 0;
                 let vk = k.vkCode;
-                let (ctrl, alt) = st(|s| {
+                // modificadores segurados agora (1 shift, 2 ctrl, 4 alt) e atalhos configurados
+                let (mods_now, hk) = st(|s| {
                     match vk {
                         0x11 | 0xA2 | 0xA3 => s.mods.0 = !up,
                         0x12 | 0xA4 | 0xA5 => s.mods.1 = !up,
+                        0x10 | 0xA0 | 0xA1 => s.mods.2 = !up,
                         _ => {}
                     }
-                    s.mods
+                    ((s.mods.2 as u32) | ((s.mods.0 as u32) << 1) | ((s.mods.1 as u32) << 2), s.hk)
                 });
-                if !up && ctrl && alt {
+                if !up {
                     let h = MSG_HWND.load(Ordering::SeqCst);
-                    if vk == 0x23 || vk == 0x13 || vk == 0x03 {
-                        // Ctrl+Alt+End ou Ctrl+Alt+Pause/Break: voltar para este PC
+                    // voltar para este PC: o atalho configurado, o de alternar, ou o de emergencia
+                    // fixo Ctrl+Alt+End (funciona mesmo que a configuracao esteja errada)
+                    let back = (mods_now == 6 && vk == 0x23)
+                        || (mods_now == hk[0].mods && same_key(vk, hk[0].vk))
+                        || (mods_now == hk[1].mods && vk == hk[1].vk);
+                    if back {
                         let _ = PostMessageW(Some(HWND(h as *mut _)), WM_FORCE_LOCAL, WPARAM(0), LPARAM(0));
                         return LRESULT(1);
                     }
-                    if vk == 'Q' as u32 {
+                    if mods_now == hk[2].mods && vk == hk[2].vk {
                         let _ = PostMessageW(Some(HWND(h as *mut _)), WM_QUIT, WPARAM(0), LPARAM(0));
                         return LRESULT(1);
                     }

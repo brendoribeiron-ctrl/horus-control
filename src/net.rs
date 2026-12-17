@@ -11,8 +11,14 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Mutex;
 use std::time::Duration;
+
+/// Sem nenhum sinal do outro PC por este tempo, a conexao e considerada perdida.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(6);
+/// Quantas mensagens cabem na fila de envio antes de a rede ser considerada travada.
+const SEND_QUEUE: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -24,6 +30,7 @@ pub enum Msg {
     Button(u16, u16),     // flags de botao (formato Raw Input) + dado (roda)
     Key(u16, u16, u8),    // vk, scancode, bit0=extended bit1=soltar
     Clip(String),         // texto da area de transferencia
+    Ping,                 // batimento: mantem a conexao viva e detecta quedas
     M2(u16, i16, i16, u16), // modo "segundo mouse": flags, dx, dy, dado
     // eventos internos (nao vao pela rede)
     Connected(u8),
@@ -42,6 +49,7 @@ impl Msg {
             Msg::Button(f, d) => { v.push(6); v.extend(f.to_le_bytes()); v.extend(d.to_le_bytes()); }
             Msg::Key(vk, sc, fl) => { v.push(7); v.extend(vk.to_le_bytes()); v.extend(sc.to_le_bytes()); v.push(*fl); }
             Msg::Clip(t) => { v.push(8); v.extend(t.as_bytes()); }
+            Msg::Ping => v.push(10),
             Msg::M2(f, x, y, d) => {
                 v.push(9);
                 v.extend(f.to_le_bytes()); v.extend(x.to_le_bytes());
@@ -65,6 +73,7 @@ impl Msg {
             7 => Msg::Key(u16at(1)?, u16at(3)?, *b.get(5)?),
             8 => Msg::Clip(String::from_utf8_lossy(&b[1..]).into_owned()),
             9 => Msg::M2(u16at(1)?, i16at(3)?, i16at(5)?, u16at(7)?),
+            10 => Msg::Ping,
             _ => return None,
         })
     }
@@ -75,7 +84,12 @@ struct Conn {
     cipher: ChaCha20Poly1305,
     dir: u8,
     ctr: u64,
+    tx: SyncSender<Vec<u8>>, // fila de envio: quem chama send() nunca bloqueia na rede
 }
+
+/// true se este PC foi quem abriu a conexao (usado para desempatar quando os dois
+/// PCs tentam assumir o controle ao mesmo tempo).
+pub static IS_CONNECTOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static CONN: Mutex<Option<Conn>> = Mutex::new(None);
 static QUEUE: Mutex<Vec<Msg>> = Mutex::new(Vec::new());
@@ -119,7 +133,6 @@ fn is_local_peer(s: &TcpStream) -> bool {
     }
 }
 
-#[allow(dead_code)]
 pub fn is_connected() -> bool {
     CONN.lock().unwrap().is_some()
 }
@@ -148,14 +161,34 @@ pub fn send(m: &Msg) {
     let Ok(ct) = c.cipher.encrypt(Nonce::from_slice(&n), plain.as_ref()) else { return };
     let mut frame = (ct.len() as u32).to_le_bytes().to_vec();
     frame.extend(ct);
-    if c.stream.write_all(&frame).is_err() {
+    // so entrega a mensagem para a fila; quem escreve na rede e outra thread.
+    // Se a fila encheu, a rede travou: derruba a conexao em vez de travar o PC.
+    if c.tx.try_send(frame).is_err() {
+        println!("[rede] Conexao perdida: a rede ficou lenta demais ou travou (fila de envio cheia).");
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// Explica por que a leitura da conexao parou.
+fn report_read_error(e: &std::io::Error) {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        WouldBlock | TimedOut => println!(
+            "[rede] Conexao perdida: o outro PC parou de responder ha mais de {}s (Wi-Fi caiu, o PC dormiu, travou ou o programa foi fechado).",
+            HEARTBEAT_TIMEOUT.as_secs()
+        ),
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe => {
+            println!("[rede] Conexao perdida: o outro PC encerrou a conexao (programa fechado ou rede caiu).")
+        }
+        _ => println!("[rede] Conexao perdida: {e}."),
     }
 }
 
 fn session(mut stream: TcpStream, key: [u8; 32], connector: bool, my_side: u8) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3))); // escrita nunca pendura
+    IS_CONNECTOR.store(connector, Ordering::SeqCst);
     let mut mine = [0u8; 16];
     if getrandom::getrandom(&mut mine).is_err() {
         return;
@@ -188,19 +221,43 @@ fn session(mut stream: TcpStream, key: [u8; 32], connector: bool, my_side: u8) {
     let id = CONN_ID.fetch_add(1, Ordering::SeqCst) + 1;
     {
         let Ok(wr) = stream.try_clone() else { return };
+        let Ok(mut writer) = stream.try_clone() else { return };
+        let (tx, rx) = sync_channel::<Vec<u8>>(SEND_QUEUE);
+        // thread que escreve na rede, na ordem; encerra quando a conexao e substituida/limpa
+        std::thread::spawn(move || {
+            for frame in rx {
+                if writer.write_all(&frame).is_err() {
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
+        });
         let mut g = CONN.lock().unwrap();
         if let Some(old) = g.take() {
             let _ = old.stream.shutdown(std::net::Shutdown::Both);
         }
-        *g = Some(Conn { stream: wr, cipher: cipher.clone(), dir: send_dir, ctr: 0 });
+        *g = Some(Conn { stream: wr, cipher: cipher.clone(), dir: send_dir, ctr: 0, tx });
     }
     send(&Msg::Hello(my_side));
+
+    // batimento: 1 mensagem por segundo mantem a conexao ativa (roteador/Wi-Fi nao
+    // derrubam sessao ociosa) e deixa os dois lados perceberem uma queda em segundos.
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if CONN_ID.load(Ordering::SeqCst) != id || !is_connected() {
+                break;
+            }
+            send(&Msg::Ping);
+        }
+    });
 
     let mut ctr = 0u64;
     let mut first = true;
     loop {
         let mut len = [0u8; 4];
-        if stream.read_exact(&mut len).is_err() {
+        if let Err(e) = stream.read_exact(&mut len) {
+            report_read_error(&e);
             break;
         }
         let len = u32::from_le_bytes(len) as usize;
@@ -208,7 +265,8 @@ fn session(mut stream: TcpStream, key: [u8; 32], connector: bool, my_side: u8) {
             break;
         }
         let mut ct = vec![0u8; len];
-        if stream.read_exact(&mut ct).is_err() {
+        if let Err(e) = stream.read_exact(&mut ct) {
+            report_read_error(&e);
             break;
         }
         let n = nonce(recv_dir, ctr);
@@ -222,12 +280,16 @@ fn session(mut stream: TcpStream, key: [u8; 32], connector: bool, my_side: u8) {
             first = false;
             match msg {
                 Msg::Hello(side) => {
-                    let _ = stream.set_read_timeout(None);
+                    // a partir daqui o outro PC manda um Ping por segundo: silencio = queda
+                    let _ = stream.set_read_timeout(Some(HEARTBEAT_TIMEOUT));
                     push(Msg::Connected(side));
                     continue;
                 }
                 _ => break,
             }
+        }
+        if matches!(msg, Msg::Ping) {
+            continue; // so serve para mostrar que o outro lado esta vivo
         }
         push(msg);
     }
@@ -269,7 +331,7 @@ pub fn start(connect_to: Option<(String, u16)>, port: u16, password: &str, my_si
                             }
                         },
                     }
-                    std::thread::sleep(Duration::from_secs(2));
+                    std::thread::sleep(Duration::from_secs(1));
                 }
             });
         }

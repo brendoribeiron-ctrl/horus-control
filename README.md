@@ -46,8 +46,13 @@ horus-control link 7777 minhasenha left IP-DO-A
 
 Use `-` no lugar da senha para lê-la da variável de ambiente `HORUS_PASSWORD`.
 
-**Atalhos:** `Ctrl+Alt+Pause/Break` (ou `Ctrl+Alt+End`) devolve o cursor ao PC de origem, e
-funciona nos dois PCs; `Ctrl+Alt+Q` fecha o programa.
+**Atalhos** (todos personalizáveis na aba *Atalhos* da janela): padrão `Ctrl+Alt+Pause` devolve o
+cursor ao PC de origem (nos dois PCs), `Ctrl+Alt+Insert` alterna de PC sem usar a borda, `Ctrl+Alt+Q`
+fecha o programa. `Ctrl+Alt+End` é a saída de emergência fixa.
+
+**Conexão estável:** batimento a cada 1 s (queda detectada em ~6 s, com o motivo no registro e
+reconexão automática), envio em fila separada (rede lenta nunca trava mouse/teclado) e vigia que
+libera o mouse/teclado se o programa travar.
 
 ## Compilar
 
