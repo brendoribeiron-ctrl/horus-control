@@ -1,0 +1,809 @@
+// Horus-control: KVM por software para Windows.
+//
+// Modos:
+//   horus-control                                   2 mouses neste PC (teste)
+//   horus-control receive <porta> <senha>           PC do monitor: mouse 2 vem da rede
+//   horus-control send <ip> <porta> <senha>         PC do mouse: envia o mouse (Ctrl+Alt+M liga/desliga)
+//   horus-control link <porta> <senha> <lado> [ip]  teclado+mouse com vai e volta entre 2 PCs
+//        <lado> = onde o OUTRO PC fica em relacao a este: left | right | top | bottom
+//        Um PC roda sem [ip] (escuta) e o outro com o ip do primeiro (conecta).
+//
+// Atalhos: Ctrl+Alt+Q sai. Ctrl+Alt+End (link) devolve o controle a este PC.
+
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Input::Pointer::*;
+use windows::Win32::UI::Input::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+mod net;
+use net::Msg;
+
+const CURSOR_SIZE: i32 = 20;
+const WM_NET: u32 = WM_APP;
+const WM_FORCE_LOCAL: u32 = WM_APP + 1;
+const BUTTON_MASK: u32 = 0x0FFF; // botoes + roda no formato Raw Input
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode { Local, Send, Recv, Link }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ctl { Local, Remote, Controlled }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side { Left, Right, Top, Bottom }
+
+impl Side {
+    fn id(self) -> u8 { match self { Side::Left => 0, Side::Right => 1, Side::Top => 2, Side::Bottom => 3 } }
+    fn opposite_id(self) -> u8 { match self { Side::Left => 1, Side::Right => 0, Side::Top => 3, Side::Bottom => 2 } }
+}
+
+struct State {
+    mode: Mode,
+    hwnd: HWND,
+    overlay: HWND,
+    // modo local / segundo mouse
+    mouse2: Option<isize>,
+    pos2: (i32, i32),
+    touch_ok: bool,
+    touching: bool,
+    screen: (i32, i32),
+    sending: bool,
+    // modo link
+    ctl: Ctl,
+    side: Side,
+    connected: bool,
+    mods: (bool, bool),
+    pressed: Vec<(u16, u16, u8)>,
+    mouse_hook: Option<HHOOK>,
+    kb_hook: Option<HHOOK>,
+    last_seq: u32,
+}
+
+thread_local! {
+    static ST: RefCell<State> = RefCell::new(State {
+        mode: Mode::Local, hwnd: HWND::default(), overlay: HWND::default(),
+        mouse2: None, pos2: (400, 400), touch_ok: false, touching: false, screen: (1920, 1080),
+        sending: false,
+        ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false),
+        pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
+    });
+}
+
+fn st<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    ST.with(|s| f(&mut s.borrow_mut()))
+}
+
+static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
+static HINST: AtomicIsize = AtomicIsize::new(0);
+
+fn wake() {
+    unsafe {
+        let h = MSG_HWND.load(Ordering::SeqCst);
+        let _ = PostMessageW(Some(HWND(h as *mut _)), WM_NET, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let usage = || println!(
+        "Uso:\n  horus-control\n  horus-control receive <porta> <senha>\n  horus-control send <ip> <porta> <senha>\n  horus-control link <porta> <senha> <left|right|top|bottom> [ip-do-outro-pc]"
+    );
+    let mut mode = Mode::Local;
+    let mut conn: Option<(String, u16)> = None;
+    let (mut port, mut pass, mut side) = (7777u16, String::new(), Side::Right);
+    match args.get(1).map(|s| s.as_str()) {
+        None => {}
+        Some("receive") if args.len() >= 4 => {
+            mode = Mode::Recv;
+            port = args[2].parse().unwrap_or(7777);
+            pass = args[3].clone();
+        }
+        Some("send") if args.len() >= 5 => {
+            mode = Mode::Send;
+            conn = Some((args[2].clone(), args[3].parse().unwrap_or(7777)));
+            pass = args[4].clone();
+        }
+        Some("link") if args.len() >= 5 => {
+            mode = Mode::Link;
+            port = args[2].parse().unwrap_or(7777);
+            pass = args[3].clone();
+            side = match args[4].as_str() {
+                "left" => Side::Left,
+                "right" => Side::Right,
+                "top" => Side::Top,
+                "bottom" => Side::Bottom,
+                _ => { usage(); return Ok(()); }
+            };
+            if let Some(ip) = args.get(5) {
+                conn = Some((ip.clone(), port));
+            }
+        }
+        _ => { usage(); return Ok(()); }
+    }
+
+    unsafe {
+        let hinst = GetModuleHandleW(None)?;
+        HINST.store(hinst.0 as isize, Ordering::SeqCst);
+
+        let cls = w!("HorusControlMsg");
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(msg_proc), hInstance: hinst.into(), lpszClassName: cls, ..Default::default()
+        });
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0), cls, w!("horus"), WINDOW_STYLE(0),
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinst.into()), None,
+        )?;
+        MSG_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+
+        let ocls = w!("HorusControlOverlay");
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(overlay_proc), hInstance: hinst.into(), lpszClassName: ocls,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0), ..Default::default()
+        });
+        let overlay = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            ocls, w!(""), WS_POPUP, 400, 400, CURSOR_SIZE, CURSOR_SIZE, None, None, Some(hinst.into()), None,
+        )?;
+        SetLayeredWindowAttributes(overlay, COLORREF(0), 0, LWA_COLORKEY)?;
+        let _ = ShowWindow(overlay, SW_HIDE);
+
+        let touch_ok = InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE).is_ok();
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        st(|s| {
+            s.mode = mode; s.hwnd = hwnd; s.overlay = overlay; s.touch_ok = touch_ok;
+            s.screen = (sw, sh); s.pos2 = (sw / 2, sh / 2); s.side = side;
+        });
+        if RegisterHotKey(Some(hwnd), 1, MOD_CONTROL | MOD_ALT, 'Q' as u32).is_err() { println!("[aviso] Ctrl+Alt+Q ja esta em uso por outro programa"); }
+
+        match mode {
+            Mode::Local => {
+                reg_mouse(hwnd, 2)?;
+                println!("Horus-control (local). Toque simulado: {}", if touch_ok { "OK" } else { "indisponivel" });
+                println!("Aperte o BOTAO DO MEIO no mouse que sera o MOUSE 2. Sair: Ctrl+Alt+Q");
+            }
+            Mode::Recv => {
+                let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
+                move_overlay();
+                net::start(None, port, &pass, 255, wake);
+                println!("Receptor (mouse 2 pela rede). Toque simulado: {}", if touch_ok { "OK" } else { "indisponivel" });
+                println!("Seu mouse normal continua funcionando. Sair: Ctrl+Alt+Q");
+            }
+            Mode::Send => {
+                RegisterHotKey(Some(hwnd), 2, MOD_CONTROL | MOD_ALT, 'M' as u32)?;
+                net::start(conn.clone(), port, &pass, 255, wake);
+                println!("Emissor. Ctrl+Alt+M liga/desliga o envio do mouse. Sair: Ctrl+Alt+Q");
+            }
+            Mode::Link => {
+                reg_mouse(hwnd, 1)?; // so observa; nao mexe no mouse local
+                SetTimer(Some(hwnd), 1, 400, None);
+                st(|s| s.last_seq = GetClipboardSequenceNumber());
+                net::start(conn.clone(), port, &pass, side.id(), wake);
+                println!("Link: o outro PC fica no lado {}. Ctrl+Alt+End devolve o controle; Ctrl+Alt+Q sai.", args[4]);
+            }
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        // limpeza: soltar teclas, tirar hooks
+        release_all_keys();
+        remove_hooks();
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- janelas
+
+unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if m == WM_PAINT {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            let brush = CreateSolidBrush(COLORREF(0x0000_00FF));
+            let old = SelectObject(dc, brush.into());
+            let pts = [
+                POINT { x: 0, y: 0 },
+                POINT { x: 0, y: CURSOR_SIZE - 2 },
+                POINT { x: (CURSOR_SIZE as f32 * 0.7) as i32, y: (CURSOR_SIZE as f32 * 0.7) as i32 },
+            ];
+            let _ = Polygon(dc, &pts);
+            SelectObject(dc, old);
+            let _ = DeleteObject(brush.into());
+            let _ = EndPaint(h, &ps);
+            return LRESULT(0);
+        }
+        DefWindowProcW(h, m, w, l)
+    }
+}
+
+unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_INPUT => {
+                on_raw_input(HRAWINPUT(l.0 as _));
+                DefWindowProcW(h, m, w, l)
+            }
+            WM_HOTKEY => {
+                if w.0 == 2 {
+                    toggle_sending(h);
+                } else {
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            WM_NET => {
+                for m in net::drain() {
+                    handle_msg(m);
+                }
+                LRESULT(0)
+            }
+            WM_FORCE_LOCAL => {
+                force_local();
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                clipboard_tick(h);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(h, m, w, l),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- geometria
+
+fn vscreen() -> (i32, i32, i32, i32) {
+    unsafe {
+        let l = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let t = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        (l, t, l + w - 1, t + h - 1)
+    }
+}
+
+fn at_edge(side: Side, p: POINT, dx: i32, dy: i32) -> bool {
+    let (l, t, r, b) = vscreen();
+    match side {
+        Side::Right => p.x >= r && dx > 0,
+        Side::Left => p.x <= l && dx < 0,
+        Side::Top => p.y <= t && dy < 0,
+        Side::Bottom => p.y >= b && dy > 0,
+    }
+}
+
+fn ratio_of(side: Side, p: POINT) -> u16 {
+    let (l, t, r, b) = vscreen();
+    let f = match side {
+        Side::Left | Side::Right => (p.y - t) as f32 / ((b - t).max(1)) as f32,
+        Side::Top | Side::Bottom => (p.x - l) as f32 / ((r - l).max(1)) as f32,
+    };
+    (f.clamp(0.0, 1.0) * 65535.0) as u16
+}
+
+fn entry_point(side: Side, ratio: u16) -> (i32, i32) {
+    let (l, t, r, b) = vscreen();
+    let f = ratio as f32 / 65535.0;
+    let inset = 6;
+    match side {
+        Side::Left => (l + inset, t + (f * (b - t) as f32) as i32),
+        Side::Right => (r - inset, t + (f * (b - t) as f32) as i32),
+        Side::Top => (l + (f * (r - l) as f32) as i32, t + inset),
+        Side::Bottom => (l + (f * (r - l) as f32) as i32, b - inset),
+    }
+}
+
+// ---------------------------------------------------------------- Raw Input
+
+/// 0 = remove, 1 = observa (nao altera o mouse), 2 = observa + NOLEGACY
+unsafe fn reg_mouse(hwnd: HWND, kind: u8) -> Result<()> {
+    unsafe {
+        let rid = [RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: match kind {
+                0 => RIDEV_REMOVE,
+                1 => RIDEV_INPUTSINK,
+                _ => RIDEV_INPUTSINK | RIDEV_NOLEGACY,
+            },
+            hwndTarget: if kind == 0 { HWND::default() } else { hwnd },
+        }];
+        RegisterRawInputDevices(&rid, size_of::<RAWINPUTDEVICE>() as u32)
+    }
+}
+
+unsafe fn on_raw_input(hri: HRAWINPUT) {
+    unsafe {
+        let mut size = 0u32;
+        let hdr = size_of::<RAWINPUTHEADER>() as u32;
+        GetRawInputData(hri, RID_INPUT, None, &mut size, hdr);
+        if size == 0 {
+            return;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetRawInputData(hri, RID_INPUT, Some(buf.as_mut_ptr() as _), &mut size, hdr) == u32::MAX {
+            return;
+        }
+        let raw = &*(buf.as_ptr() as *const RAWINPUT);
+        if raw.header.dwType != RIM_TYPEMOUSE.0 {
+            return;
+        }
+        let dev = raw.header.hDevice.0 as isize;
+        let mouse = raw.data.mouse;
+        let flags = mouse.Anonymous.Anonymous.usButtonFlags as u32;
+        let data = mouse.Anonymous.Anonymous.usButtonData;
+        let (dx, dy) = (mouse.lLastX, mouse.lLastY);
+        let relative = (mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 as u16) == 0;
+        let mode = st(|s| s.mode);
+
+        match mode {
+            Mode::Link => on_raw_link(relative, dx, dy, flags, data),
+            Mode::Send => {
+                if st(|s| s.sending) && relative {
+                    net::send(&Msg::M2(flags as u16, dx as i16, dy as i16, data));
+                }
+            }
+            Mode::Local => on_raw_local(dev, relative, dx, dy, flags, data),
+            Mode::Recv => {}
+        }
+    }
+}
+
+unsafe fn on_raw_local(dev: isize, relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
+    unsafe {
+        let chosen = st(|s| s.mouse2);
+        match chosen {
+            None => {
+                if flags & RI_MOUSE_MIDDLE_BUTTON_DOWN != 0 {
+                    st(|s| {
+                        s.mouse2 = Some(dev);
+                        let _ = ShowWindow(s.overlay, SW_SHOWNOACTIVATE);
+                    });
+                    println!("Mouse 2 definido (dispositivo {dev:#x}).");
+                    move_overlay();
+                } else if relative {
+                    move_main(dx, dy);
+                    send_buttons(flags, data);
+                }
+            }
+            Some(c) if c == dev => apply_mouse2(dx, dy, flags, relative),
+            Some(_) => {
+                if relative {
+                    move_main(dx, dy);
+                }
+                send_buttons(flags, data);
+            }
+        }
+    }
+}
+
+unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
+    unsafe {
+        let (ctl, side, connected) = st(|s| (s.ctl, s.side, s.connected));
+        match ctl {
+            Ctl::Local => {
+                if !connected || !relative || (dx == 0 && dy == 0) {
+                    return;
+                }
+                // nao troca de PC arrastando janela/seleção
+                if GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 {
+                    return;
+                }
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                if at_edge(side, p, dx, dy) {
+                    enter_remote(ratio_of(side, p));
+                }
+            }
+            Ctl::Remote => {
+                if relative && (dx != 0 || dy != 0) {
+                    let cx = dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    let cy = dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    net::send(&Msg::Move(cx, cy));
+                }
+                if flags & BUTTON_MASK != 0 {
+                    net::send(&Msg::Button((flags & BUTTON_MASK) as u16, data));
+                }
+            }
+            Ctl::Controlled => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- troca de controle
+
+unsafe fn enter_remote(ratio: u16) {
+    unsafe {
+        st(|s| { s.ctl = Ctl::Remote; s.mods = (false, false); });
+        net::send(&Msg::Enter(ratio));
+        install_hooks();
+        println!("[controle] agora controlando o OUTRO PC");
+    }
+}
+
+unsafe fn leave_remote(ret: Option<u16>) {
+    unsafe {
+        remove_hooks();
+        let side = st(|s| { s.ctl = Ctl::Local; s.side });
+        if let Some(r) = ret {
+            let (x, y) = entry_point(side, r);
+            let _ = SetCursorPos(x, y);
+        }
+        println!("[controle] controle de volta neste PC");
+    }
+}
+
+unsafe fn force_local() {
+    unsafe {
+        if st(|s| s.ctl) == Ctl::Remote {
+            net::send(&Msg::Release);
+            leave_remote(None);
+        }
+    }
+}
+
+unsafe fn handle_msg(m: Msg) {
+    unsafe {
+        let (mode, side) = st(|s| (s.mode, s.side));
+        match m {
+            Msg::Connected(peer) => {
+                st(|s| s.connected = true);
+                println!("[rede] pareado com o outro PC");
+                if mode == Mode::Link && peer != side.opposite_id() {
+                    println!("[aviso] os lados nao combinam: este PC diz que o outro esta no lado {:?}; o outro diz estar em {:?}", side.id(), peer);
+                }
+            }
+            Msg::Disconnected => {
+                st(|s| s.connected = false);
+                println!("[rede] desconectado");
+                if st(|s| s.ctl) == Ctl::Remote {
+                    leave_remote(None);
+                }
+                release_all_keys();
+                st(|s| if s.ctl == Ctl::Controlled { s.ctl = Ctl::Local });
+                if mode == Mode::Recv && st(|s| s.touching) {
+                    st(|s| s.touching = false);
+                    inject_touch(POINTER_FLAG_UP);
+                }
+            }
+            Msg::Enter(r) if mode == Mode::Link => {
+                st(|s| s.ctl = Ctl::Controlled);
+                let (x, y) = entry_point(side, r);
+                let _ = SetCursorPos(x, y);
+            }
+            Msg::Leave(r) if mode == Mode::Link => {
+                if st(|s| s.ctl) == Ctl::Remote {
+                    leave_remote(Some(r));
+                }
+            }
+            Msg::Release if mode == Mode::Link => {
+                release_all_keys();
+                st(|s| if s.ctl == Ctl::Controlled { s.ctl = Ctl::Local });
+            }
+            Msg::Move(dx, dy) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {
+                let (dx, dy) = (dx as i32, dy as i32);
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                if at_edge(side, p, dx, dy) {
+                    release_all_keys();
+                    st(|s| s.ctl = Ctl::Local);
+                    net::send(&Msg::Leave(ratio_of(side, p)));
+                } else {
+                    let (l, t, r, b) = vscreen();
+                    let _ = SetCursorPos((p.x + dx).clamp(l, r), (p.y + dy).clamp(t, b));
+                }
+            }
+            Msg::Button(f, d) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {
+                send_buttons(f as u32, d);
+            }
+            Msg::Key(vk, sc, fl) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {
+                inject_key(vk, sc, fl);
+            }
+            Msg::Clip(t) if mode == Mode::Link => {
+                clipboard_set(&t);
+            }
+            Msg::M2(f, dx, dy, d) if mode == Mode::Recv => {
+                let _ = d;
+                apply_mouse2(dx as i32, dy as i32, f as u32, true);
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- hooks (so enquanto controla o outro PC)
+
+unsafe fn install_hooks() {
+    unsafe {
+        let hi = HINSTANCE(HINST.load(Ordering::SeqCst) as *mut _);
+        let mh = SetWindowsHookExW(WH_MOUSE_LL, Some(ms_proc), Some(hi), 0).ok();
+        let kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), Some(hi), 0).ok();
+        st(|s| { s.mouse_hook = mh; s.kb_hook = kh; });
+    }
+}
+
+unsafe fn remove_hooks() {
+    unsafe {
+        let (mh, kh) = st(|s| (s.mouse_hook.take(), s.kb_hook.take()));
+        if let Some(h) = mh { let _ = UnhookWindowsHookEx(h); }
+        if let Some(h) = kh { let _ = UnhookWindowsHookEx(h); }
+    }
+}
+
+unsafe extern "system" fn ms_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 {
+            let info = &*(l.0 as *const MSLLHOOKSTRUCT);
+            if info.flags & 1 == 0 {
+                return LRESULT(1); // engole mouse fisico enquanto controla o outro PC
+            }
+        }
+        CallNextHookEx(None, code, w, l)
+    }
+}
+
+unsafe extern "system" fn kb_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 {
+            let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
+            let fl = k.flags.0;
+            if fl & 0x10 == 0 {
+                let up = fl & 0x80 != 0;
+                let ext = fl & 0x01 != 0;
+                let vk = k.vkCode;
+                let (ctrl, alt) = st(|s| {
+                    match vk {
+                        0x11 | 0xA2 | 0xA3 => s.mods.0 = !up,
+                        0x12 | 0xA4 | 0xA5 => s.mods.1 = !up,
+                        _ => {}
+                    }
+                    s.mods
+                });
+                if !up && ctrl && alt {
+                    let h = MSG_HWND.load(Ordering::SeqCst);
+                    if vk == 0x23 {
+                        // Ctrl+Alt+End: voltar para este PC
+                        let _ = PostMessageW(Some(HWND(h as *mut _)), WM_FORCE_LOCAL, WPARAM(0), LPARAM(0));
+                        return LRESULT(1);
+                    }
+                    if vk == 'Q' as u32 {
+                        let _ = PostMessageW(Some(HWND(h as *mut _)), WM_QUIT, WPARAM(0), LPARAM(0));
+                        return LRESULT(1);
+                    }
+                }
+                net::send(&Msg::Key(vk as u16, k.scanCode as u16, (ext as u8) | ((up as u8) << 1)));
+                return LRESULT(1);
+            }
+        }
+        CallNextHookEx(None, code, w, l)
+    }
+}
+
+// ---------------------------------------------------------------- injecao de entrada
+
+unsafe fn inject_key(vk: u16, sc: u16, fl: u8) {
+    unsafe {
+        let ext = fl & 1 != 0;
+        let up = fl & 2 != 0;
+        st(|s| {
+            let key = (vk, sc, ext as u8);
+            if up {
+                s.pressed.retain(|k| *k != key);
+            } else if !s.pressed.contains(&key) {
+                s.pressed.push(key);
+            }
+        });
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if ext { flags |= KEYEVENTF_EXTENDEDKEY; }
+        if up { flags |= KEYEVENTF_KEYUP; }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: sc, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+            },
+        };
+        SendInput(&[input], size_of::<INPUT>() as i32);
+    }
+}
+
+unsafe fn release_all_keys() {
+    unsafe {
+        let keys: Vec<_> = st(|s| std::mem::take(&mut s.pressed));
+        for (vk, sc, ext) in keys {
+            let mut flags = KEYEVENTF_KEYUP;
+            if ext != 0 { flags |= KEYEVENTF_EXTENDEDKEY; }
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: sc, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+                },
+            };
+            SendInput(&[input], size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+unsafe fn move_main(dx: i32, dy: i32) {
+    unsafe {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetCursorPos(p.x + dx, p.y + dy);
+    }
+}
+
+unsafe fn send_buttons(flags: u32, data: u16) {
+    unsafe {
+        let mut evs: Vec<(MOUSE_EVENT_FLAGS, u32)> = Vec::new();
+        if flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 { evs.push((MOUSEEVENTF_LEFTDOWN, 0)); }
+        if flags & RI_MOUSE_LEFT_BUTTON_UP != 0 { evs.push((MOUSEEVENTF_LEFTUP, 0)); }
+        if flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 { evs.push((MOUSEEVENTF_RIGHTDOWN, 0)); }
+        if flags & RI_MOUSE_RIGHT_BUTTON_UP != 0 { evs.push((MOUSEEVENTF_RIGHTUP, 0)); }
+        if flags & RI_MOUSE_MIDDLE_BUTTON_DOWN != 0 { evs.push((MOUSEEVENTF_MIDDLEDOWN, 0)); }
+        if flags & RI_MOUSE_MIDDLE_BUTTON_UP != 0 { evs.push((MOUSEEVENTF_MIDDLEUP, 0)); }
+        if flags & RI_MOUSE_WHEEL != 0 { evs.push((MOUSEEVENTF_WHEEL, data as i16 as i32 as u32)); }
+        if flags & RI_MOUSE_HWHEEL != 0 { evs.push((MOUSEEVENTF_HWHEEL, data as i16 as i32 as u32)); }
+        for (f, d) in evs {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: d, dwFlags: f, time: 0, dwExtraInfo: 0 },
+                },
+            };
+            SendInput(&[input], size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- segundo mouse (toque sintetico)
+
+unsafe fn apply_mouse2(dx: i32, dy: i32, flags: u32, relative: bool) {
+    unsafe {
+        if relative && (dx != 0 || dy != 0) {
+            st(|s| {
+                let (sw, sh) = s.screen;
+                s.pos2.0 = (s.pos2.0 + dx).clamp(0, sw - 1);
+                s.pos2.1 = (s.pos2.1 + dy).clamp(0, sh - 1);
+            });
+            move_overlay();
+            if st(|s| s.touching) {
+                inject_touch(POINTER_FLAG_UPDATE);
+            }
+        }
+        if flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
+            st(|s| s.touching = true);
+            inject_touch(POINTER_FLAG_DOWN);
+        }
+        if flags & RI_MOUSE_LEFT_BUTTON_UP != 0 && st(|s| s.touching) {
+            st(|s| s.touching = false);
+            inject_touch(POINTER_FLAG_UP);
+        }
+    }
+}
+
+unsafe fn toggle_sending(hwnd: HWND) {
+    unsafe {
+        if !st(|s| s.sending) {
+            if reg_mouse(hwnd, 2).is_ok() {
+                st(|s| s.sending = true);
+                println!("Envio LIGADO: este mouse controla o outro PC (Ctrl+Alt+M desliga).");
+            }
+        } else {
+            net::send(&Msg::M2(RI_MOUSE_LEFT_BUTTON_UP as u16, 0, 0, 0));
+            let _ = reg_mouse(hwnd, 0);
+            st(|s| s.sending = false);
+            println!("Envio DESLIGADO: o mouse voltou a controlar este PC.");
+        }
+    }
+}
+
+unsafe fn move_overlay() {
+    unsafe {
+        let (ov, p) = st(|s| (s.overlay, s.pos2));
+        let _ = SetWindowPos(ov, Some(HWND_TOPMOST), p.0, p.1, CURSOR_SIZE, CURSOR_SIZE, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
+unsafe fn inject_touch(phase: POINTER_FLAGS) {
+    unsafe {
+        let (ok, pos) = st(|s| (s.touch_ok, s.pos2));
+        if !ok {
+            return;
+        }
+        let mut c = POINTER_TOUCH_INFO::default();
+        c.pointerInfo.pointerType = PT_TOUCH;
+        c.pointerInfo.pointerId = 1;
+        c.pointerInfo.ptPixelLocation = POINT { x: pos.0, y: pos.1 };
+        c.pointerInfo.pointerFlags = if phase == POINTER_FLAG_UP {
+            POINTER_FLAG_UP
+        } else {
+            phase | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        };
+        c.touchFlags = TOUCH_FLAG_NONE;
+        c.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
+        c.rcContact = RECT { left: pos.0 - 2, top: pos.1 - 2, right: pos.0 + 2, bottom: pos.1 + 2 };
+        c.orientation = 90;
+        c.pressure = 32000;
+        let _ = InjectTouchInput(&[c]);
+    }
+}
+
+// ---------------------------------------------------------------- area de transferencia
+
+unsafe fn clipboard_tick(hwnd: HWND) {
+    unsafe {
+        if st(|s| s.mode) != Mode::Link || !st(|s| s.connected) {
+            return;
+        }
+        let seq = GetClipboardSequenceNumber();
+        if seq == st(|s| s.last_seq) {
+            return;
+        }
+        st(|s| s.last_seq = seq);
+        if let Some(t) = clipboard_get(hwnd) {
+            if !t.is_empty() && t.len() < 500_000 {
+                net::send(&Msg::Clip(t));
+            }
+        }
+    }
+}
+
+unsafe fn clipboard_get(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(h) = GetClipboardData(13) {
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if !p.is_null() {
+                let mut n = 0usize;
+                while *p.add(n) != 0 && n < 400_000 {
+                    n += 1;
+                }
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+                let _ = GlobalUnlock(g);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+unsafe fn clipboard_set(text: &str) {
+    unsafe {
+        let hwnd = st(|s| s.hwnd);
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return;
+        }
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * 2;
+        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let p = GlobalLock(g) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+                let _ = GlobalUnlock(g);
+                let _ = EmptyClipboard();
+                let _ = SetClipboardData(13, Some(HANDLE(g.0)));
+            }
+        }
+        let _ = CloseClipboard();
+        // nao reenviar o que acabamos de receber
+        st(|s| s.last_seq = GetClipboardSequenceNumber());
+    }
+}
