@@ -196,17 +196,17 @@ unsafe fn create_controls(hwnd: HWND) {
 
         // ---- aba Atalhos
         mk(hwnd, w!("STATIC"), "Clique numa caixa e aperte as teclas desejadas.", 0, 0, 20, TOP + 4, 430, 22, 322);
-        let names = ["Voltar ao PC de origem", "Alternar entre os 2 PCs", "Sair do programa", "Enviar mouse 2 (liga/desliga)"];
+        let names = ["Voltar ao PC de origem", "Alternar entre os 2 PCs", "Sair do programa", "Enviar mouse 2 (liga/desliga)", "Segurar: mexe o cursor do outro"];
         for (i, n) in names.iter().enumerate() {
             let y = TOP + 40 + i as i32 * 44;
             mk(hwnd, w!("STATIC"), n, 0, 0, 20, y + 4, 215, 22, 311 + i as i32);
             mk(hwnd, w!("msctls_hotkey32"), "", tab | WS_BORDER.0, 0, 240, y, 210, 26, ID_HK0 + i as i32);
             hk_to_ctl(hwnd, i, crate::engine::DEFAULT_HK[i]);
         }
-        mk(hwnd, w!("BUTTON"), "Restaurar padrao", BS_PUSHBUTTON as u32 | tab, 0, 20, TOP + 224, 200, 32, ID_HK_RESET);
+        mk(hwnd, w!("BUTTON"), "Restaurar padrao", BS_PUSHBUTTON as u32 | tab, 0, 20, TOP + 262, 200, 32, ID_HK_RESET);
         mk(hwnd, w!("STATIC"),
-            "Vale ao Parar e Iniciar de novo.\r\nUse Ctrl ou Alt junto, para nao atrapalhar a digitacao.\r\nEmergencia: Ctrl+Alt+End sempre devolve o controle.\r\nEnviar mouse 2 so vale no modo Enviar.",
-            0, 0, 20, TOP + 268, 430, 96, 321);
+            "Vale ao Parar e Iniciar de novo.\r\nUse Ctrl ou Alt junto, para nao atrapalhar a digitacao.\r\nEmergencia: Ctrl+Alt+End sempre devolve o controle.\r\nSegurar vale no modo 2 cursores (sem Ctrl/Alt).",
+            0, 0, 20, TOP + 306, 430, 84, 321);
 
         mkc(hwnd, w!("STATIC"), "Modo", 0, 0, 20, 20, 90, 22, 0);
         let mode = mkc(hwnd, w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | tab, 0, 140, 16, 310, 200, ID_MODE);
@@ -273,7 +273,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     ID_EXIT => quit(h),
                     ID_MODE if code == CBN_SELCHANGE => update_mode_ui(h),
                     ID_HK_RESET => {
-                        for i in 0..4 {
+                        for i in 0..5 {
                             hk_to_ctl(h, i, crate::engine::DEFAULT_HK[i]);
                         }
                     }
@@ -499,9 +499,9 @@ unsafe fn start_engine(h: HWND) {
             set_banner(h, 3, "Neste modo e preciso informar o IP do outro PC (rode ipconfig nele e use o IPv4).");
             return;
         }
-        let hks: Vec<_> = (0..4).map(|i| hk_from_ctl(h, i)).collect();
-        for i in 0..4 {
-            for j in (i + 1)..4 {
+        let hks: Vec<_> = (0..5).map(|i| hk_from_ctl(h, i)).collect();
+        for i in 0..5 {
+            for j in (i + 1)..5 {
                 if hks[i] == hks[j] && hks[i].vk != 0 {
                     set_banner(h, 3, &format!("Dois atalhos estao iguais ({}). Mude um deles na aba Atalhos.", crate::engine::hk_name(hks[i])));
                     return;
@@ -807,7 +807,7 @@ fn config_path() -> std::path::PathBuf {
     std::path::Path::new(&base).join("horus-control").join("config.ini")
 }
 
-const HK_KEYS: [&str; 4] = ["hk_ret", "hk_switch", "hk_quit", "hk_send"];
+const HK_KEYS: [&str; 5] = ["hk_ret", "hk_switch", "hk_quit", "hk_send", "hk_hold"];
 
 fn save_config(h: HWND) {
     let p = config_path();

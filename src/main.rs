@@ -1,5 +1,5 @@
 // Horus-control: um unico executavel.
-//   sem argumentos  -> abre a interface (janela + bandeja)
+//   sem argumentos  -> abre a interface (Dioxus + bandeja; janela nativa se faltar o WebView2)
 //   com argumentos  -> roda como motor (linha de comando); a interface tambem
 //                      chama o proprio executavel assim, escondido.
 #![windows_subsystem = "windows"]
@@ -7,6 +7,7 @@
 mod engine;
 mod gui;
 mod net;
+mod ui;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
@@ -14,11 +15,26 @@ use windows::Win32::System::Console::*;
 use windows::core::*;
 
 fn main() -> Result<()> {
-    if std::env::args().len() > 1 {
-        attach_console();
-        engine::engine_main()
-    } else {
-        gui::gui_main()
+    let first = std::env::args().nth(1);
+    match first.as_deref() {
+        // sem argumentos (ou iniciado com o Windows): interface
+        None | Some("--autostart") | Some("--no-elevate") => {
+            // administrador: sem isso o Windows barra o controle de janelas elevadas
+            if !ui::is_elevated() && !std::env::args().any(|a| a == "--no-elevate") && ui::relaunch_elevated() {
+                return Ok(());
+            }
+            if ui::webview2_ok() {
+                ui::run();
+                Ok(())
+            } else {
+                // sem WebView2 (Windows enxuto): janela nativa simples
+                gui::gui_main()
+            }
+        }
+        Some(_) => {
+            attach_console();
+            engine::engine_main()
+        }
     }
 }
 

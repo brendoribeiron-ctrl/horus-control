@@ -75,7 +75,8 @@ struct State {
     // movimento do mouse acumulado para mandar em lotes (menos pacotes)
     pend: (i32, i32),
     last_flush: std::time::Instant,
-    hk: [Hk; 4], // atalhos: voltar, alternar, sair, enviar-mouse
+    hk: [Hk; 5], // atalhos: voltar, alternar, sair, enviar-mouse, segurar-para-mexer-o-outro
+    steering: bool, // modo 2 cursores: tecla segurada = o mouse daqui mexe so o cursor do outro PC
 }
 
 /// Atalho: mods = 1 shift, 2 ctrl, 4 alt (mesmo formato do controle de atalho do Windows).
@@ -86,13 +87,14 @@ pub struct Hk {
 }
 
 /// Padroes: voltar = Ctrl+Alt+Pause, alternar = Ctrl+Alt+Insert, sair = Ctrl+Alt+Q, enviar = Ctrl+Alt+M.
-pub const DEFAULT_HK: [Hk; 4] = [
+pub const DEFAULT_HK: [Hk; 5] = [
     Hk { mods: 6, vk: 0x13 },
     Hk { mods: 6, vk: 0x2D },
     Hk { mods: 6, vk: 0x51 },
     Hk { mods: 6, vk: 0x4D },
+    Hk { mods: 0, vk: 0x91 }, // segurar: Scroll Lock
 ];
-const HK_KEYS: [&str; 4] = ["hk_ret", "hk_switch", "hk_quit", "hk_send"];
+const HK_KEYS: [&str; 5] = ["hk_ret", "hk_switch", "hk_quit", "hk_send", "hk_hold"];
 
 fn config_file() -> std::path::PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
@@ -100,7 +102,7 @@ fn config_file() -> std::path::PathBuf {
 }
 
 /// Le os atalhos do config.ini (a mesma configuracao da janela); o que faltar usa o padrao.
-fn load_hotkeys() -> [Hk; 4] {
+fn load_hotkeys() -> [Hk; 5] {
     let mut hk = DEFAULT_HK;
     if let Ok(txt) = std::fs::read_to_string(config_file()) {
         for line in txt.lines() {
@@ -136,6 +138,10 @@ pub fn hk_name(h: Hk) -> String {
         0x27 => "Direita".to_string(),
         0x28 => "Baixo".to_string(),
         0x20 => "Espaco".to_string(),
+        0x91 => "ScrollLock".to_string(),
+        0xA0 | 0xA1 => "Shift direito".to_string(),
+        0xA2 | 0xA3 => "Ctrl direito".to_string(),
+        0xA4 | 0xA5 => "Alt direito".to_string(),
         0x70..=0x87 => format!("F{}", h.vk - 0x6F),
         0x30..=0x39 | 0x41..=0x5A => (h.vk as u8 as char).to_string(),
         v => format!("tecla {v:#x}"),
@@ -163,7 +169,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, steering: false, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -283,17 +289,17 @@ pub fn engine_main() -> Result<()> {
                 println!("Aperte o BOTAO DO MEIO no mouse que sera o MOUSE 2. Sair: {}", hk_name(k_quit));
             }
             Mode::Dual => {
-                // os dois mouses sempre existem: o daqui continua normal e e enviado ao outro PC
-                // como 2o cursor; o do outro PC aparece aqui como 2o cursor (clica de verdade)
+                // sem a tecla: seu mouse mexe so neste PC. SEGURANDO a tecla: o mouse daqui
+                // mexe so o 2o cursor no outro PC (e este PC fica parado). Solta e volta ao normal.
                 reg_mouse(hwnd, 1)?;
                 let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
                 move_overlay();
-                st(|s| s.sending = true);
-                if RegisterHotKey(Some(hwnd), 2, to_mod(k_send.mods), k_send.vk).is_err() {
-                    println!("[aviso] {} (ligar/desligar envio) ja esta em uso por outro programa", hk_name(k_send));
-                }
+                let hi = HINSTANCE(HINST.load(Ordering::SeqCst) as *mut _);
+                let mh = SetWindowsHookExW(WH_MOUSE_LL, Some(dual_ms_proc), Some(hi), 0).ok();
+                let kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(dual_kb_proc), Some(hi), 0).ok();
+                st(|s| { s.mouse_hook = mh; s.kb_hook = kh; });
                 net::start(conn.clone(), port, &pass, 254, wake);
-                println!("Dois cursores: seu mouse tambem aparece no outro PC e o mouse dele aparece aqui. {} liga/desliga o envio do seu mouse. Sair: {}", hk_name(k_send), hk_name(k_quit));
+                println!("Dois cursores: o mouse do outro PC aparece aqui como 2o cursor. Segure {} para o SEU mouse mexer o cursor do outro PC; solte para voltar a mexer este PC. Sair: {}", hk_name(hk[4]), hk_name(k_quit));
             }
             Mode::Recv => {
                 let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
@@ -543,7 +549,7 @@ unsafe fn on_raw_input(hri: HRAWINPUT) {
             }
             Mode::Local => on_raw_local(dev, relative, dx, dy, flags, data),
             Mode::Dual => {
-                if st(|s| s.sending) && relative {
+                if st(|s| s.steering) && relative {
                     net::send(&Msg::M2(flags as u16, dx as i16, dy as i16, data));
                 }
             }
@@ -681,6 +687,10 @@ unsafe fn enter_remote(ratio: u16, far: bool) {
 /// o mouse e o teclado deste PC presos.
 unsafe fn release_local_input() {
     unsafe {
+        if st(|s| s.mode) == Mode::Dual {
+            st(|s| s.steering = false); // os ganchos do modo 2 cursores ficam; so solta a direcao
+            return;
+        }
         remove_hooks();
         let hwnd = st(|s| {
             s.pend = (0, 0);
@@ -979,6 +989,42 @@ unsafe fn remove_hooks() {
         let (mh, kh) = st(|s| (s.mouse_hook.take(), s.kb_hook.take()));
         if let Some(h) = mh { let _ = UnhookWindowsHookEx(h); }
         if let Some(h) = kh { let _ = UnhookWindowsHookEx(h); }
+    }
+}
+
+unsafe extern "system" fn dual_ms_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 && st(|s| s.steering) {
+            let info = &*(l.0 as *const MSLLHOOKSTRUCT);
+            if info.flags & 1 == 0 {
+                return LRESULT(1); // mouse parado aqui enquanto a tecla esta segurada
+            }
+        }
+        CallNextHookEx(None, code, w, l)
+    }
+}
+
+unsafe extern "system" fn dual_kb_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 {
+            let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
+            if k.flags.0 & 0x10 == 0 {
+                let (hold, connected, was) = st(|s| (s.hk[4].vk, s.connected, s.steering));
+                if k.vkCode == hold {
+                    let up = k.flags.0 & 0x80 != 0;
+                    let now = !up && connected;
+                    if now != was {
+                        st(|s| s.steering = now);
+                        if !now {
+                            // solta o botao do cursor fantasma, senao ele fica preso apertado
+                            net::send(&Msg::M2(RI_MOUSE_LEFT_BUTTON_UP as u16, 0, 0, 0));
+                        }
+                    }
+                    return LRESULT(1); // a tecla de segurar nao chega nos programas
+                }
+            }
+        }
+        CallNextHookEx(None, code, w, l)
     }
 }
 
