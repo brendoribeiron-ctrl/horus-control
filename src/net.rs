@@ -9,7 +9,7 @@ use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -93,6 +93,33 @@ fn push(m: Msg) {
     }
 }
 
+/// Traduz o erro de conexao em um motivo claro e uma sugestao.
+fn explain_connect_error(e: &std::io::Error, ip: &str, port: u16) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        ConnectionRefused => format!(
+            "O outro PC ({ip}) recusou a conexao: o Horus-control nao esta rodando la, ou a porta {port} la e diferente. Inicie o programa no outro PC primeiro."
+        ),
+        TimedOut | WouldBlock => format!(
+            "Sem resposta de {ip}:{port}. Confira: o IP esta certo? o outro PC esta ligado e na mesma rede? o Firewall dele libera a porta {port} (rede privada)?"
+        ),
+        HostUnreachable | NetworkUnreachable => format!(
+            "{ip} esta inalcancavel. Confira o IP e se os dois PCs estao na mesma rede (Wi-Fi de convidados costuma isolar os aparelhos)."
+        ),
+        _ => format!("Nao consegui conectar a {ip}:{port} ({e})."),
+    }
+}
+
+/// Sem senha, so aceita quem esta na rede local (IPv4 privado, loopback ou link-local).
+fn is_local_peer(s: &TcpStream) -> bool {
+    match s.peer_addr().map(|a| a.ip()) {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+#[allow(dead_code)]
 pub fn is_connected() -> bool {
     CONN.lock().unwrap().is_some()
 }
@@ -141,6 +168,11 @@ fn session(mut stream: TcpStream, key: [u8; 32], connector: bool, my_side: u8) {
         stream.read_exact(&mut theirs).is_ok() && stream.write_all(&mine).is_ok()
     };
     if !ok {
+        if connector {
+            println!("[erro] O outro lado nao respondeu como o Horus-control: pode ser outro programa usando essa porta, uma versao diferente, ou a conexao caiu no meio.");
+        } else {
+            println!("[aviso] Alguem conectou mas nao era o Horus-control (descartado).");
+        }
         return;
     }
     let (cn, ln) = if connector { (mine, theirs) } else { (theirs, mine) };
@@ -182,7 +214,7 @@ fn session(mut stream: TcpStream, key: [u8; 32], connector: bool, my_side: u8) {
         let n = nonce(recv_dir, ctr);
         ctr += 1;
         let Ok(pt) = cipher.decrypt(Nonce::from_slice(&n), ct.as_ref()) else {
-            println!("[rede] mensagem invalida ou senha errada; conexao encerrada");
+            println!("[erro] Senha diferente nos dois PCs (ou versoes diferentes do programa). Digite a mesma senha nos dois, ou deixe as duas em branco.");
             break;
         };
         let Some(msg) = Msg::decode(&pt) else { continue };
@@ -212,27 +244,52 @@ fn session(mut stream: TcpStream, key: [u8; 32], connector: bool, my_side: u8) {
 pub fn start(connect_to: Option<(String, u16)>, port: u16, password: &str, my_side: u8, wake: fn()) {
     *WAKE.lock().unwrap() = Some(wake);
     let key = derive_key(password);
+    let open = password.is_empty(); // sem senha: so rede local
     match connect_to {
         Some((ip, p)) => {
-            std::thread::spawn(move || loop {
-                if let Ok(s) = TcpStream::connect((ip.as_str(), p)) {
-                    println!("[rede] conectado a {ip}:{p}");
-                    session(s, key, true, my_side);
-                    println!("[rede] conexao encerrada; tentando de novo...");
+            std::thread::spawn(move || {
+                let mut last = String::new(); // so repete o erro quando o motivo muda
+                loop {
+                    let addr = (ip.as_str(), p).to_socket_addrs().ok().and_then(|mut a| a.next());
+                    match addr {
+                        None => {
+                            let m = format!("O endereco \"{ip}\" nao e um IP valido. Confira o IP do outro PC (use o numero do ipconfig, como 192.168.0.15).");
+                            if m != last { println!("[erro] {m}"); last = m; }
+                        }
+                        Some(a) => match TcpStream::connect_timeout(&a, Duration::from_secs(4)) {
+                            Ok(s) => {
+                                last.clear();
+                                println!("[rede] conectado a {ip}:{p}");
+                                session(s, key, true, my_side);
+                                println!("[rede] conexao encerrada; tentando de novo...");
+                            }
+                            Err(e) => {
+                                let m = explain_connect_error(&e, &ip, p);
+                                if m != last { println!("[erro] {m}"); last = m; }
+                            }
+                        },
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
                 }
-                std::thread::sleep(Duration::from_secs(2));
             });
         }
         None => {
             std::thread::spawn(move || {
                 let l = match TcpListener::bind(("0.0.0.0", port)) {
                     Ok(l) => l,
-                    Err(e) => { println!("[rede] nao consegui abrir a porta {port}: {e}"); return; }
+                    Err(e) => {
+                        println!("[erro] Nao consegui abrir a porta {port} para esperar o outro PC ({e}). Provavelmente outro programa (ou outra copia do Horus-control) ja usa essa porta: troque a porta nos dois PCs.");
+                        return;
+                    }
                 };
                 println!("[rede] aguardando conexao na porta {port}...");
                 for c in l.incoming() {
                     if let Ok(s) = c {
                         println!("[rede] conexao de {:?}", s.peer_addr().ok());
+                        if open && !is_local_peer(&s) {
+                            println!("[aviso] Conexao recusada: sem senha so aceito PCs da rede local.");
+                            continue;
+                        }
                         std::thread::spawn(move || session(s, key, false, my_side));
                     }
                 }

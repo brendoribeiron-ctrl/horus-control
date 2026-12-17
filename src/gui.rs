@@ -30,6 +30,8 @@ const ID_LOG: i32 = 109;
 const ID_EXIT: i32 = 110;
 const ID_LBL_IP: i32 = 111;
 const ID_LBL_SIDE: i32 = 112;
+const ID_LBL_PASS: i32 = 113;
+const ID_LBL_PASS2: i32 = 114;
 const IDM_OPEN: usize = 201;
 const IDM_TOGGLE: usize = 202;
 const IDM_QUIT: usize = 203;
@@ -42,6 +44,7 @@ static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 static LOG_Q: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static MAIN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static SCALE: Mutex<f32> = Mutex::new(1.0);
+static BANNER: Mutex<(u8, String)> = Mutex::new((0, String::new()));
 
 fn sc(v: i32) -> i32 {
     (v as f32 * *SCALE.lock().unwrap()).round() as i32
@@ -62,12 +65,16 @@ pub fn gui_main() -> Result<()> {
             lpszClassName: w!("HorusLayout"), hCursor: LoadCursorW(None, IDC_HAND)?, ..Default::default()
         });
         RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(banner_proc), hInstance: hinst.into(),
+            lpszClassName: w!("HorusBanner"), hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(main_proc), hInstance: hinst.into(), lpszClassName: w!("HorusGui"),
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
             hCursor: LoadCursorW(None, IDC_ARROW)?, hIcon: LoadIconW(None, IDI_APPLICATION)?, ..Default::default()
         });
 
-        let (w, h) = (sc(480), sc(660));
+        let (w, h) = (sc(480), sc(720));
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0), w!("HorusGui"), w!("Horus-control"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -111,7 +118,7 @@ unsafe fn create_controls(hwnd: HWND) {
         let tab = WS_TABSTOP.0;
         mk(hwnd, w!("STATIC"), "Modo", 0, 0, 20, 20, 90, 22, 0);
         let mode = mk(hwnd, w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | tab, 0, 140, 16, 310, 200, ID_MODE);
-        for t in ["Vai e volta: teclado + mouse nos 2 PCs", "Receber mouse 2 (este PC tem o monitor)", "Enviar mouse 2 (este PC tem o mouse)"] {
+        for t in ["Vai e volta: teclado + mouse nos 2 PCs", "Receber mouse 2 (este PC tem o monitor)", "Enviar mouse 2 (este PC tem o mouse)", "2 mouses neste PC (mesma tela)"] {
             SendMessageW(mode, CB_ADDSTRING, None, Some(LPARAM(HSTRING::from(t).as_ptr() as isize)));
         }
         SendMessageW(mode, CB_SETCURSEL, Some(WPARAM(0)), None);
@@ -123,7 +130,8 @@ unsafe fn create_controls(hwnd: HWND) {
         mk(hwnd, w!("STATIC"), "Porta", 0, 0, 20, 96, 90, 22, 0);
         mk(hwnd, w!("EDIT"), "7777", ES_NUMBER as u32 | WS_BORDER.0 | tab, 0, 140, 92, 80, 26, ID_PORT);
 
-        mk(hwnd, w!("STATIC"), "Senha", 0, 0, 20, 134, 90, 22, 0);
+        mk(hwnd, w!("STATIC"), "Senha", 0, 0, 20, 134, 90, 22, ID_LBL_PASS);
+        mk(hwnd, w!("STATIC"), "(opcional)", 0, 0, 338, 134, 120, 22, ID_LBL_PASS2);
         mk(hwnd, w!("EDIT"), "", ES_PASSWORD as u32 | ES_AUTOHSCROLL as u32 | WS_BORDER.0 | tab, 0, 140, 130, 190, 26, ID_PASS);
 
         mk(hwnd, w!("STATIC"), "Onde fica o outro PC? (clique no lado)", 0, 0, 20, 172, 430, 22, ID_LBL_SIDE);
@@ -133,8 +141,8 @@ unsafe fn create_controls(hwnd: HWND) {
         mk(hwnd, w!("BUTTON"), "Iniciar", BS_DEFPUSHBUTTON as u32 | tab, 0, 20, 430, 200, 38, ID_START);
         mk(hwnd, w!("BUTTON"), "Sair do programa", BS_PUSHBUTTON as u32 | tab, 0, 240, 430, 210, 38, ID_EXIT);
 
-        mk(hwnd, w!("STATIC"), "Parado", 0, 0, 20, 482, 430, 24, ID_STATUS);
-        mk(hwnd, w!("EDIT"), "", ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL.0 | WS_BORDER.0, 0, 20, 510, 430, 100, ID_LOG);
+        mk(hwnd, w!("HorusBanner"), "", 0, 0, 20, 476, 430, 92, ID_STATUS);
+        mk(hwnd, w!("EDIT"), "", ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL.0 | WS_BORDER.0, 0, 20, 576, 430, 80, ID_LOG);
 
         // fonte moderna em todos os controles
         let font = CreateFontW(-sc(16), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -159,6 +167,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             WM_CREATE => {
                 create_controls(h);
                 add_tray(h);
+                set_banner(h, 0, "Parado");
                 load_config(h);
                 update_mode_ui(h);
                 LRESULT(0)
@@ -254,7 +263,13 @@ unsafe fn update_mode_ui(h: HWND) {
     unsafe {
         let m = mode_index(h);
         // 0 link: IP opcional, canvas ativo | 1 receber: sem IP | 2 enviar: IP obrigatorio
-        let _ = EnableWindow(GetDlgItem(Some(h), ID_IP).unwrap(), m != 1);
+        // 3 = 2 mouses neste PC: nao usa rede (IP, porta e senha desligados)
+        let net = m != 3;
+        let _ = EnableWindow(GetDlgItem(Some(h), ID_IP).unwrap(), m != 1 && net);
+        let _ = EnableWindow(GetDlgItem(Some(h), ID_PORT).unwrap(), net);
+        let _ = EnableWindow(GetDlgItem(Some(h), ID_PASS).unwrap(), net);
+        let _ = EnableWindow(GetDlgItem(Some(h), ID_LBL_PASS).unwrap(), net);
+        let _ = EnableWindow(GetDlgItem(Some(h), ID_LBL_PASS2).unwrap(), net);
         let _ = EnableWindow(GetDlgItem(Some(h), ID_CANVAS).unwrap(), m == 0);
         let _ = EnableWindow(GetDlgItem(Some(h), ID_LBL_SIDE).unwrap(), m == 0);
         let _ = InvalidateRect(GetDlgItem(Some(h), ID_CANVAS).ok(), None, true);
@@ -350,7 +365,7 @@ unsafe fn toggle_engine(h: HWND) {
     unsafe {
         if CHILD.lock().unwrap().is_some() {
             stop_engine();
-            set_status(h, "Parado");
+            set_banner(h, 0, "Parado");
             set_text(h, ID_START, "Iniciar");
             append_log(h, "[gui] parado");
         } else {
@@ -373,12 +388,8 @@ unsafe fn start_engine(h: HWND) {
         let ip = get_text(h, ID_IP).trim().to_string();
         let port = get_text(h, ID_PORT).trim().to_string();
         let pass = get_text(h, ID_PASS);
-        if pass.is_empty() {
-            set_status(h, "Digite uma senha (a mesma nos dois PCs)");
-            return;
-        }
         if mode == 2 && ip.is_empty() {
-            set_status(h, "Neste modo e preciso informar o IP do outro PC");
+            set_banner(h, 3, "Neste modo e preciso informar o IP do outro PC (rode ipconfig nele e use o IPv4).");
             return;
         }
         let port = if port.is_empty() { "7777".to_string() } else { port };
@@ -390,11 +401,12 @@ unsafe fn start_engine(h: HWND) {
                 a
             }
             1 => vec!["receive".into(), port.clone(), "-".into()],
-            _ => vec!["send".into(), ip.clone(), port.clone(), "-".into()],
+            2 => vec!["send".into(), ip.clone(), port.clone(), "-".into()],
+            _ => vec!["local".into()], // 2 mouses neste PC
         };
         // o proprio executavel, com argumentos, roda como motor
         let Ok(exe) = std::env::current_exe() else {
-            set_status(h, "Nao consegui localizar o proprio executavel");
+            set_banner(h, 3, "Nao consegui localizar o proprio executavel para iniciar o motor.");
             return;
         };
         let child = Command::new(exe)
@@ -411,19 +423,37 @@ unsafe fn start_engine(h: HWND) {
                 let err = c.stderr.take();
                 *CHILD.lock().unwrap() = Some(c);
                 let hw = h.0 as isize;
-                for r in [out.map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), err.map(|e| Box::new(e) as Box<dyn std::io::Read + Send>)].into_iter().flatten() {
+                let readers = [
+                    out.map(|o| Box::new(o) as Box<dyn std::io::Read + Send>),
+                    err.map(|e| Box::new(e) as Box<dyn std::io::Read + Send>),
+                ];
+                for (i, r) in readers.into_iter().flatten().enumerate() {
                     std::thread::spawn(move || {
                         for line in BufReader::new(r).lines().map_while(|l| l.ok()) {
                             LOG_Q.lock().unwrap().push(line);
                             let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_LOG, WPARAM(0), LPARAM(0));
                         }
+                        // o motor fechou sozinho (nao foi o botao Parar, que ja limpou CHILD)
+                        if i == 0 && CHILD.lock().unwrap().is_some() {
+                            LOG_Q.lock().unwrap().push("[erro] O motor parou inesperadamente. Veja o registro acima.".into());
+                            let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_LOG, WPARAM(0), LPARAM(0));
+                        }
                     });
                 }
                 set_text(h, ID_START, "Parar");
-                set_status(h, if mode == 1 || (mode == 0 && ip.is_empty()) { "Aguardando conexao do outro PC..." } else { "Conectando..." });
+                set_banner(h, 1, if mode == 3 {
+                    "Aperte o botao do MEIO no mouse que sera o mouse 2"
+                } else if mode == 1 || (mode == 0 && ip.is_empty()) {
+                    "Aguardando o outro PC conectar..."
+                } else {
+                    "Conectando ao outro PC..."
+                });
+                if pass.is_empty() && mode != 3 {
+                    append_log(h, "[gui] aviso: sem senha. So PCs da rede local conseguem conectar.");
+                }
                 append_log(h, "[gui] iniciado");
             }
-            Err(e) => set_status(h, &format!("Falha ao iniciar: {e}")),
+            Err(e) => set_banner(h, 3, &format!("Falha ao iniciar o motor: {e}")),
         }
     }
 }
@@ -431,30 +461,167 @@ unsafe fn start_engine(h: HWND) {
 unsafe fn on_engine_line(h: HWND, line: &str) {
     unsafe {
         append_log(h, line);
-        let status = if line.contains("pareado") {
-            Some("Conectado ao outro PC")
-        } else if line.contains("desconectado") || line.contains("conexao encerrada") {
-            Some("Desconectado. Tentando de novo...")
+        let cur = BANNER.lock().unwrap().0;
+        if let Some(motivo) = line.strip_prefix("[erro] ") {
+            // erro: faixa vermelha com o motivo e o que fazer
+            set_banner(h, 3, motivo);
+            if motivo.starts_with("O motor parou") {
+                stop_engine();
+                set_text(h, ID_START, "Iniciar");
+            }
+        } else if line.contains("pareado") {
+            set_banner(h, 2, "CONECTADO ao outro PC");
+        } else if let Some(aviso) = line.strip_prefix("[aviso] Conectado, mas") {
+            set_banner(h, 1, &format!("Conectado, mas{aviso}"));
         } else if line.contains("controlando o OUTRO PC") {
-            Some("Controlando o OUTRO PC (Ctrl+Alt+End volta)")
-        } else if line.contains("controle de volta") {
-            Some("Conectado. Controle neste PC")
+            set_banner(h, 4, "Controlando o OUTRO PC. Para voltar: Ctrl+Alt+Pause (ou Ctrl+Alt+End)");
+        } else if line.contains("controle de volta") || line.contains("controle devolvido") {
+            set_banner(h, 2, "CONECTADO. O controle esta neste PC");
+        } else if line.contains("desconectado") {
+            // nao apaga uma falha vermelha ja mostrada (ex.: senha errada)
+            if cur != 3 {
+                set_banner(h, 1, "Conexao perdida. Tentando de novo...");
+            }
         } else if line.contains("aguardando conexao") {
-            Some("Aguardando conexao do outro PC...")
-        } else if line.contains("nao consegui abrir a porta") {
-            Some("Porta em uso ou bloqueada")
-        } else {
-            None
-        };
-        if let Some(s) = status {
-            set_status(h, s);
+            set_banner(h, 1, "Aguardando o outro PC conectar...");
+        } else if line.contains("Mouse 2 definido") {
+            set_banner(h, 2, "Mouse 2 ATIVO (cursor vermelho na tela)");
         }
     }
 }
 
-fn set_status(h: HWND, s: &str) {
-    set_text(h, ID_STATUS, s);
-    update_tray_tip(h, s);
+// ---------------------------------------------------------------- faixa de status
+
+/// kind: 0 parado (cinza), 1 espera (amarelo), 2 sucesso (verde), 3 erro (vermelho), 4 controlando (azul)
+fn set_banner(h: HWND, kind: u8, text: &str) {
+    let changed = {
+        let mut b = BANNER.lock().unwrap();
+        let ch = b.0 != kind;
+        *b = (kind, text.to_string());
+        ch
+    };
+    unsafe {
+        let _ = InvalidateRect(GetDlgItem(Some(h), ID_STATUS).ok(), None, true);
+        update_tray_tip(h, text);
+        // com a janela escondida, avisa pela bandeja quando conecta ou falha
+        if changed && (kind == 2 || kind == 3) && !IsWindowVisible(h).as_bool() {
+            let title = if kind == 2 { "Horus-control: conectado" } else { "Horus-control: erro" };
+            balloon(h, title, text, kind == 3);
+        }
+    }
+}
+
+unsafe fn balloon(h: HWND, title: &str, text: &str, error: bool) {
+    unsafe {
+        let mut nid = tray_data(h, "");
+        nid.uFlags = NIF_INFO;
+        let t: Vec<u16> = title.encode_utf16().take(63).collect();
+        nid.szInfoTitle[..t.len()].copy_from_slice(&t);
+        let b: Vec<u16> = text.encode_utf16().take(255).collect();
+        nid.szInfo[..b.len()].copy_from_slice(&b);
+        nid.dwInfoFlags = if error { NIIF_ERROR } else { NIIF_INFO };
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+unsafe extern "system" fn banner_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if m != WM_PAINT {
+            return DefWindowProcW(h, m, w, l);
+        }
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(h, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(h, &mut rc);
+        let (kind, text) = BANNER.lock().unwrap().clone();
+        let color = match kind {
+            0 => rgb(110, 114, 125),
+            1 => rgb(205, 130, 0),
+            2 => rgb(22, 150, 70),
+            3 => rgb(200, 40, 40),
+            _ => rgb(0, 120, 212),
+        };
+        let null_pen = CreatePen(PS_NULL, 0, color);
+        let brush = CreateSolidBrush(color);
+        let white = CreateSolidBrush(rgb(255, 255, 255));
+        let old_pen = SelectObject(dc, null_pen.into());
+        let old_brush = SelectObject(dc, brush.into());
+        let _ = RoundRect(dc, 0, 0, rc.right, rc.bottom, sc(12), sc(12));
+
+        // icone: circulo branco com a marca na cor da faixa
+        let d = sc(38);
+        let (ix, iy) = (sc(14), (rc.bottom - d) / 2);
+        SelectObject(dc, white.into());
+        let _ = Ellipse(dc, ix, iy, ix + d, iy + d);
+        let px = |p: i32| ix + d * p / 100;
+        let py = |p: i32| iy + d * p / 100;
+        match kind {
+            2 | 3 => {
+                let pen = CreatePen(PS_SOLID, sc(4), color);
+                SelectObject(dc, pen.into());
+                if kind == 2 {
+                    // visto
+                    let _ = MoveToEx(dc, px(26), py(52), None);
+                    let _ = LineTo(dc, px(43), py(68));
+                    let _ = LineTo(dc, px(76), py(33));
+                } else {
+                    // X
+                    let _ = MoveToEx(dc, px(31), py(31), None);
+                    let _ = LineTo(dc, px(69), py(69));
+                    let _ = MoveToEx(dc, px(69), py(31), None);
+                    let _ = LineTo(dc, px(31), py(69));
+                }
+                SelectObject(dc, null_pen.into());
+                let _ = DeleteObject(pen.into());
+            }
+            1 => {
+                // tres pontinhos (aguardando)
+                SelectObject(dc, brush.into());
+                for i in 0..3 {
+                    let cx = px(24 + i * 26);
+                    let r = d * 7 / 100 + 1;
+                    let _ = Ellipse(dc, cx - r, py(50) - r, cx + r, py(50) + r);
+                }
+            }
+            4 => {
+                // seta para a direita (controlando o outro PC)
+                SelectObject(dc, brush.into());
+                let tri = [POINT { x: px(36), y: py(28) }, POINT { x: px(36), y: py(72) }, POINT { x: px(74), y: py(50) }];
+                let _ = Polygon(dc, &tri);
+            }
+            _ => {
+                // pausa (parado)
+                SelectObject(dc, brush.into());
+                let _ = Rectangle(dc, px(32), py(28), px(45), py(72));
+                let _ = Rectangle(dc, px(55), py(28), px(68), py(72));
+            }
+        }
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+        let _ = DeleteObject(null_pen.into());
+        let _ = DeleteObject(brush.into());
+        let _ = DeleteObject(white.into());
+
+        // texto branco, centralizado na vertical
+        let font = CreateFontW(-sc(13), 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+        let old_font = SelectObject(dc, font.into());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, rgb(255, 255, 255));
+        let mut t: Vec<u16> = text.encode_utf16().collect();
+        let left = ix + d + sc(14);
+        let width = rc.right - left - sc(12);
+        let mut calc = RECT { left: 0, top: 0, right: width, bottom: 0 };
+        DrawTextW(dc, &mut t, &mut calc, DT_CALCRECT | DT_WORDBREAK);
+        let th = calc.bottom.min(rc.bottom - sc(8));
+        let top = (rc.bottom - th) / 2;
+        let mut draw = RECT { left, top, right: left + width, bottom: top + th };
+        DrawTextW(dc, &mut t, &mut draw, DT_WORDBREAK);
+        SelectObject(dc, old_font);
+        let _ = DeleteObject(font.into());
+        let _ = EndPaint(h, &ps);
+        LRESULT(0)
+    }
 }
 
 fn append_log(h: HWND, line: &str) {
@@ -540,7 +707,7 @@ fn load_config(h: HWND) -> String {
         unsafe {
             match k {
                 "mode" => {
-                    let i = v.parse::<usize>().unwrap_or(0).min(2);
+                    let i = v.parse::<usize>().unwrap_or(0).min(3);
                     SendMessageW(GetDlgItem(Some(h), ID_MODE).unwrap(), CB_SETCURSEL, Some(WPARAM(i)), None);
                 }
                 "ip" => set_text(h, ID_IP, v),

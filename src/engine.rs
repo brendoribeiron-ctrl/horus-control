@@ -8,7 +8,7 @@
 //        <lado> = onde o OUTRO PC fica em relacao a este: left | right | top | bottom
 //        Um PC roda sem [ip] (escuta) e o outro com o ip do primeiro (conecta).
 //
-// Atalhos: Ctrl+Alt+Q sai. Ctrl+Alt+End (link) devolve o controle a este PC.
+// Atalhos: Ctrl+Alt+Q sai. Ctrl+Alt+Pause/Break (ou Ctrl+Alt+End) devolve o cursor ao PC de origem.
 
 use std::cell::RefCell;
 use std::mem::size_of;
@@ -135,6 +135,9 @@ pub fn engine_main() -> Result<()> {
     if pass == "-" {
         pass = std::env::var("HORUS_PASSWORD").unwrap_or_default();
     }
+    if pass.is_empty() && mode != Mode::Local {
+        println!("[aviso] SEM SENHA: a conexao nao e protegida. Por seguranca, so aceito PCs da rede local.");
+    }
 
     unsafe {
         let hinst = GetModuleHandleW(None)?;
@@ -194,7 +197,10 @@ pub fn engine_main() -> Result<()> {
                 SetTimer(Some(hwnd), 1, 400, None);
                 st(|s| s.last_seq = GetClipboardSequenceNumber());
                 net::start(conn.clone(), port, &pass, side.id(), wake);
-                println!("Link: o outro PC fica no lado {}. Ctrl+Alt+End devolve o controle; Ctrl+Alt+Q sai.", args[4]);
+                // Ctrl+Alt+Pause/Break: volta o cursor para o PC de origem (vale nos dois PCs)
+                let _ = RegisterHotKey(Some(hwnd), 3, MOD_CONTROL | MOD_ALT, 0x13); // VK_PAUSE
+                let _ = RegisterHotKey(Some(hwnd), 4, MOD_CONTROL | MOD_ALT, 0x03); // VK_CANCEL (Ctrl+Break)
+                println!("Link: o outro PC fica no lado {}. Ctrl+Alt+Pause (ou Ctrl+Alt+End) devolve o controle; Ctrl+Alt+Q sai.", args[4]);
             }
         }
 
@@ -244,6 +250,8 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
             WM_HOTKEY => {
                 if w.0 == 2 {
                     toggle_sending(h);
+                } else if w.0 == 3 || w.0 == 4 {
+                    return_to_origin();
                 } else {
                     PostQuitMessage(0);
                 }
@@ -384,7 +392,7 @@ unsafe fn on_raw_local(dev: isize, relative: bool, dx: i32, dy: i32, flags: u32,
                     send_buttons(flags, data);
                 }
             }
-            Some(c) if c == dev => apply_mouse2(dx, dy, flags, relative),
+            Some(c) if c == dev => apply_mouse2(dx, dy, flags, data, relative),
             Some(_) => {
                 if relative {
                     move_main(dx, dy);
@@ -460,6 +468,31 @@ unsafe fn force_local() {
     }
 }
 
+/// Ctrl+Alt+Pause/Break: devolve o controle ao PC de origem, de qualquer um dos dois lados.
+unsafe fn return_to_origin() {
+    unsafe {
+        let (ctl, side) = st(|s| (s.ctl, s.side));
+        match ctl {
+            // este PC esta mandando teclas/mouse para o outro: volta para ca
+            Ctl::Remote => force_local(),
+            // este PC esta sendo controlado: avisa o outro para pegar o cursor de volta
+            Ctl::Controlled => {
+                release_all_keys();
+                st(|s| s.ctl = Ctl::Local);
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                net::send(&Msg::Leave(ratio_of(side, p)));
+                println!("[controle] controle devolvido ao PC de origem");
+            }
+            Ctl::Local => {}
+        }
+    }
+}
+
+fn side_name(id: u8) -> &'static str {
+    match id { 0 => "a esquerda", 1 => "a direita", 2 => "em cima", _ => "embaixo" }
+}
+
 unsafe fn handle_msg(m: Msg) {
     unsafe {
         let (mode, side) = st(|s| (s.mode, s.side));
@@ -468,7 +501,10 @@ unsafe fn handle_msg(m: Msg) {
                 st(|s| s.connected = true);
                 println!("[rede] pareado com o outro PC");
                 if mode == Mode::Link && peer != side.opposite_id() {
-                    println!("[aviso] os lados nao combinam: este PC diz que o outro esta no lado {:?}; o outro diz estar em {:?}", side.id(), peer);
+                    println!(
+                        "[aviso] Conectado, mas os lados nao combinam: aqui o outro PC fica {} e la este PC fica {} (deveriam ser opostos).",
+                        side_name(side.id()), side_name(peer)
+                    );
                 }
             }
             Msg::Disconnected => {
@@ -521,8 +557,7 @@ unsafe fn handle_msg(m: Msg) {
                 clipboard_set(&t);
             }
             Msg::M2(f, dx, dy, d) if mode == Mode::Recv => {
-                let _ = d;
-                apply_mouse2(dx as i32, dy as i32, f as u32, true);
+                apply_mouse2(dx as i32, dy as i32, f as u32, d, true);
             }
             _ => {}
         }
@@ -579,8 +614,8 @@ unsafe extern "system" fn kb_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 });
                 if !up && ctrl && alt {
                     let h = MSG_HWND.load(Ordering::SeqCst);
-                    if vk == 0x23 {
-                        // Ctrl+Alt+End: voltar para este PC
+                    if vk == 0x23 || vk == 0x13 || vk == 0x03 {
+                        // Ctrl+Alt+End ou Ctrl+Alt+Pause/Break: voltar para este PC
                         let _ = PostMessageW(Some(HWND(h as *mut _)), WM_FORCE_LOCAL, WPARAM(0), LPARAM(0));
                         return LRESULT(1);
                     }
@@ -677,8 +712,28 @@ unsafe fn send_buttons(flags: u32, data: u16) {
 
 // ---------------------------------------------------------------- segundo mouse (toque sintetico)
 
-unsafe fn apply_mouse2(dx: i32, dy: i32, flags: u32, relative: bool) {
+/// Clique direito, botao do meio e rolagem do mouse 2: o toque sintetico so faz o
+/// clique esquerdo, entao aqui o cursor real "visita" a posicao do mouse 2,
+/// faz o evento e volta (tudo dentro da mesma mensagem, sem a mao do usuario).
+unsafe fn teleport_event(pos: (i32, i32), flags: u32, data: u16) {
     unsafe {
+        let mut old = POINT::default();
+        let _ = GetCursorPos(&mut old);
+        let _ = SetCursorPos(pos.0, pos.1);
+        send_buttons(flags, data);
+        let _ = SetCursorPos(old.x, old.y);
+    }
+}
+
+unsafe fn apply_mouse2(dx: i32, dy: i32, flags: u32, data: u16, relative: bool) {
+    unsafe {
+        let other = flags
+            & (RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_UP | RI_MOUSE_MIDDLE_BUTTON_DOWN
+                | RI_MOUSE_MIDDLE_BUTTON_UP | RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL);
+        if other != 0 {
+            let pos = st(|s| s.pos2);
+            teleport_event(pos, other, data);
+        }
         if relative && (dx != 0 || dy != 0) {
             st(|s| {
                 let (sw, sh) = s.screen;

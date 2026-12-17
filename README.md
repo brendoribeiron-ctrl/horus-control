@@ -14,6 +14,9 @@ local) vira um cursor independente no mesmo monitor, via toque sintético.
 - Teclado e mouse (botões, rolagem vertical e horizontal)
 - Área de transferência (texto) sincronizada
 - Conexão criptografada (ChaCha20-Poly1305), chave da sessão nova a cada conexão
+- Senha opcional (sem senha, só aceita PCs da rede local)
+- **2 cursores na mesma tela**: modo "2 mouses neste PC", ou um mouse vindo de outro PC
+  (clique esquerdo por toque sintético; clique direito, meio e rolagem por salto do cursor)
 - Interface com ícone na bandeja, ou linha de comando
 - Executáveis únicos, sem dependências em tempo de execução
 
@@ -43,7 +46,8 @@ horus-control link 7777 minhasenha left IP-DO-A
 
 Use `-` no lugar da senha para lê-la da variável de ambiente `HORUS_PASSWORD`.
 
-**Atalhos:** `Ctrl+Alt+End` devolve o controle ao PC atual; `Ctrl+Alt+Q` fecha o programa.
+**Atalhos:** `Ctrl+Alt+Pause/Break` (ou `Ctrl+Alt+End`) devolve o cursor ao PC de origem, e
+funciona nos dois PCs; `Ctrl+Alt+Q` fecha o programa.
 
 ## Compilar
 
