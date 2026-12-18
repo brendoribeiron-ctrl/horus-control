@@ -45,6 +45,41 @@ static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 static TX: OnceLock<UnboundedSender<Ev>> = OnceLock::new();
 static RX: Mutex<Option<UnboundedReceiver<Ev>>> = Mutex::new(None);
 
+/// Poe o motor num Job Object do Windows: se a interface fechar de qualquer jeito (botao X,
+/// Gerenciador de Tarefas, queda), o Windows encerra o motor junto e nada fica em segundo plano.
+fn kill_with_us(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::*;
+    static JOB: OnceLock<isize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let Ok(j) = CreateJobObjectW(None, None) else { return 0 };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let _ = SetInformationJobObject(
+            j,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        j.0 as isize
+    });
+    if job != 0 {
+        unsafe {
+            let _ = AssignProcessToJobObject(HANDLE(job as *mut _), HANDLE(child.as_raw_handle()));
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum Upd {
+    Idle,
+    Busy(&'static str),
+    Latest,
+    Available(crate::updater::Release),
+    Error(String),
+}
+
 fn stop_engine() {
     if let Some(mut c) = CHILD.lock().unwrap().take() {
         let _ = c.kill();
@@ -80,6 +115,7 @@ fn start_engine(mode: usize, ip: &str, port: &str, pass: &str, side: u8) -> Resu
         child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>),
         child.stderr.take().map(|e| Box::new(e) as Box<dyn std::io::Read + Send>),
     ];
+    kill_with_us(&child);
     *CHILD.lock().unwrap() = Some(child);
     let tx = TX.get().unwrap().clone();
     for (i, r) in readers.into_iter().flatten().enumerate() {
@@ -320,6 +356,7 @@ fn tray_icon_image() -> (Vec<u8>, u32, u32) {
 }
 
 pub fn run() {
+    crate::updater::cleanup();
     let (tx, rx) = unbounded_channel();
     let _ = TX.set(tx);
     *RX.lock().unwrap() = Some(rx);
@@ -338,7 +375,7 @@ pub fn run() {
                 .with_window(win)
                 .with_menu(None)
                 .with_disable_context_menu(true)
-                .with_close_behaviour(WindowCloseBehaviour::WindowHides),
+                .with_close_behaviour(WindowCloseBehaviour::WindowCloses),
         )
         .launch(app);
 }
@@ -365,6 +402,7 @@ fn app() -> Element {
     let mut hint = use_signal(String::new);
     let mut show_pass = use_signal(|| false);
     let elevated = use_hook(is_elevated);
+    let mut upd = use_signal(|| Upd::Idle);
 
     let window = use_window();
 
@@ -663,6 +701,54 @@ fn app() -> Element {
 
             if !elevated {
                 p { class: "warn", "Sem administrador: janelas de administrador (como o Gerenciador de Tarefas) nao serao controladas. Feche e abra de novo aceitando o aviso do Windows." }
+            }
+
+            section { class: "update",
+                span { class: "ver", "Versao {crate::updater::VERSION}" }
+                span { class: "updmsg",
+                    match upd() {
+                        Upd::Idle => String::new(),
+                        Upd::Busy(t) => t.to_string(),
+                        Upd::Latest => "Esta e a versao mais recente.".to_string(),
+                        Upd::Available(r) => format!("Nova versao {} disponivel.", r.tag),
+                        Upd::Error(e) => format!("Falhou: {e}"),
+                    }
+                }
+                button {
+                    class: if matches!(upd(), Upd::Available(_)) { "go small" } else { "ghost small" },
+                    disabled: matches!(upd(), Upd::Busy(_)),
+                    onclick: move |_| {
+                        let cur = upd();
+                        spawn(async move {
+                            if let Upd::Available(rel) = cur {
+                                upd.set(Upd::Busy("Baixando e conferindo o arquivo..."));
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                std::thread::spawn(move || { let _ = tx.send(crate::updater::install(&rel)); });
+                                match rx.await {
+                                    Ok(Ok(exe)) => {
+                                        // a versao nova abre ja como administrador (herda deste processo)
+                                        stop_engine();
+                                        let _ = Command::new(exe).spawn();
+                                        std::process::exit(0);
+                                    }
+                                    Ok(Err(e)) => upd.set(Upd::Error(e)),
+                                    Err(_) => upd.set(Upd::Error("interrompido".into())),
+                                }
+                            } else {
+                                upd.set(Upd::Busy("Procurando..."));
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                std::thread::spawn(move || { let _ = tx.send(crate::updater::check()); });
+                                match rx.await {
+                                    Ok(Ok(Some(r))) => upd.set(Upd::Available(r)),
+                                    Ok(Ok(None)) => upd.set(Upd::Latest),
+                                    Ok(Err(e)) => upd.set(Upd::Error(e)),
+                                    Err(_) => upd.set(Upd::Error("interrompido".into())),
+                                }
+                            }
+                        });
+                    },
+                    if matches!(upd(), Upd::Available(_)) { "Atualizar agora" } else { "Procurar atualizacao" }
+                }
             }
 
             section { class: "logbox",

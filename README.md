@@ -79,6 +79,14 @@ Gera um único arquivo: `target/release/horus-control.exe`.
 Este programa permite que outro computador digite e clique neste. Use só em redes de
 confiança e com senha forte.
 
+## Atualizar
+
+Na janela, `Procurar atualizacao` consulta o release mais recente no GitHub; `Atualizar agora`
+baixa o exe, confere o SHA256 publicado nas notas do release e reabre o programa ja na versao nova.
+Pela linha de comando: `horus-control update`.
+
+Fechar a janela encerra o programa e o motor. Para deixa-lo rodando, minimize.
+
 ## Antivirus
 
 O Windows Defender pode bloquear o exe como `Trojan:Win32/Bearfoos.B!ml`. E um falso positivo de

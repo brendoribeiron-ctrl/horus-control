@@ -8,6 +8,7 @@ mod engine;
 mod gui;
 mod net;
 mod ui;
+mod updater;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
@@ -30,6 +31,19 @@ fn main() -> Result<()> {
                 // sem WebView2 (Windows enxuto): janela nativa simples
                 gui::gui_main()
             }
+        }
+        // atualizacao pela linha de comando: horus-control update
+        Some("update") => {
+            attach_console();
+            match updater::check() {
+                Ok(None) => println!("Ja esta na versao mais recente ({}).", updater::VERSION),
+                Ok(Some(r)) => match updater::install(&r) {
+                    Ok(p) => println!("Atualizado para {}: {}", r.tag, p.display()),
+                    Err(e) => println!("[erro] {e}"),
+                },
+                Err(e) => println!("[erro] {e}"),
+            }
+            Ok(())
         }
         Some(_) => {
             attach_console();
