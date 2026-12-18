@@ -15,7 +15,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -25,7 +25,7 @@ jobs:
 
       - name: Guardar o exe (sem assinatura)
         id: upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: horus-control-unsigned
           path: target/release/horus-control.exe
@@ -53,3 +53,8 @@ jobs:
           gh release view $env:GITHUB_REF_NAME 2>$null
           if ($LASTEXITCODE -ne 0) { gh release create $env:GITHUB_REF_NAME --title $env:GITHUB_REF_NAME --notes "SHA256: $hash" }
           gh release upload $env:GITHUB_REF_NAME $exe --clobber
+          # o exe do release passa a ser este: atualiza o SHA256 das notas para bater com ele
+          $body = gh release view $env:GITHUB_REF_NAME --json body -q .body
+          if ($body -match 'SHA256: [0-9a-fA-F]{64}') { $body = $body -replace 'SHA256: [0-9a-fA-F]{64}', "SHA256: $hash" } else { $body = "$body`n`nSHA256: $hash" }
+          $body | Out-File -Encoding utf8 notes.md
+          gh release edit $env:GITHUB_REF_NAME --notes-file notes.md
