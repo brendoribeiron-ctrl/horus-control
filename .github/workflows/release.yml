@@ -1,0 +1,55 @@
+# Compila o horus-control.exe no GitHub (build publica e reproduzivel) quando uma tag v* e enviada,
+# e anexa o exe ao release da tag. A assinatura pelo SignPath entra aqui depois que o projeto
+# for aprovado (ver SIGNING.md).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Compilar
+        run: cargo build --release --locked
+
+      - name: Guardar o exe (sem assinatura)
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: horus-control-unsigned
+          path: target/release/horus-control.exe
+
+      # Depois da aprovacao no SignPath Foundation, descomente e preencha os ids:
+      # - name: Assinar (SignPath)
+      #   uses: signpath/github-action-submit-signing-request@v1
+      #   with:
+      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      #     organization-id: "<id da organizacao no SignPath>"
+      #     project-slug: "horus-control"
+      #     signing-policy-slug: "release-signing"
+      #     github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      #     wait-for-completion: true
+      #     output-artifact-directory: signed
+
+      - name: Anexar ao release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = if (Test-Path signed/horus-control.exe) { "signed/horus-control.exe" } else { "target/release/horus-control.exe" }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          gh release view $env:GITHUB_REF_NAME 2>$null
+          if ($LASTEXITCODE -ne 0) { gh release create $env:GITHUB_REF_NAME --title $env:GITHUB_REF_NAME --notes "SHA256: $hash" }
+          gh release upload $env:GITHUB_REF_NAME $exe --clobber

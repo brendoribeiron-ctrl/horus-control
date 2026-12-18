@@ -78,3 +78,12 @@ Gera um único arquivo: `target/release/horus-control.exe`.
 
 Este programa permite que outro computador digite e clique neste. Use só em redes de
 confiança e com senha forte.
+
+## Antivirus
+
+O Windows Defender pode bloquear o exe como `Trojan:Win32/Bearfoos.B!ml`. E um falso positivo de
+deteccao automatica; veja [SIGNING.md](SIGNING.md) para conferir o arquivo e o plano de assinatura.
+
+## Licenca
+
+MIT. Veja [LICENSE](LICENSE).
