@@ -85,7 +85,8 @@ Na janela, `Procurar atualizacao` consulta o release mais recente no GitHub; `At
 baixa o exe, confere o SHA256 publicado nas notas do release e reabre o programa ja na versao nova.
 Pela linha de comando: `horus-control update`.
 
-Fechar a janela encerra o programa e o motor. Para deixa-lo rodando, minimize.
+Fechar a janela (X) deixa o programa rodando na bandeja. Para encerrar de vez: botao `Sair` no topo da
+janela, ou clique direito no icone da bandeja > `Sair (encerrar)`.
 
 ## Antivirus
 

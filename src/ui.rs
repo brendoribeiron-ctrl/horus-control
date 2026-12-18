@@ -80,6 +80,12 @@ enum Upd {
     Error(String),
 }
 
+/// Encerra de vez: motor e interface.
+fn quit_app() {
+    stop_engine();
+    std::process::exit(0);
+}
+
 fn stop_engine() {
     if let Some(mut c) = CHILD.lock().unwrap().take() {
         let _ = c.kill();
@@ -375,7 +381,7 @@ pub fn run() {
                 .with_window(win)
                 .with_menu(None)
                 .with_disable_context_menu(true)
-                .with_close_behaviour(WindowCloseBehaviour::WindowCloses),
+                .with_close_behaviour(WindowCloseBehaviour::WindowHides), // X = continua na bandeja
         )
         .launch(app);
 }
@@ -415,7 +421,7 @@ fn app() -> Element {
     let tray_menu = use_hook(|| {
         let menu = Menu::new();
         let open = MenuItem::with_id("open", "Abrir", true, None);
-        let quit = MenuItem::with_id("quit", "Sair", true, None);
+        let quit = MenuItem::with_id("quit", "Sair (encerrar)", true, None);
         let _ = menu.append_items(&[&open, &quit]);
         let (rgba, w, h) = tray_icon_image();
         init_tray_icon(menu, Icon::from_rgba(rgba, w, h).ok())
@@ -437,10 +443,7 @@ fn app() -> Element {
                 window.set_visible(true);
                 window.set_focus();
             }
-            _ => {
-                stop_engine();
-                std::process::exit(0);
-            }
+            _ => quit_app(),
         });
     }
 
@@ -545,6 +548,7 @@ fn app() -> Element {
             header {
                 h1 { "Horus-control" }
                 nav {
+                    button { class: "tab quit", title: "Encerra o programa e o motor", onclick: move |_| quit_app(), "Sair" }
                     button { class: if tab() == 0 { "tab on" } else { "tab" }, onclick: move |_| tab.set(0), "Conexao" }
                     button { class: if tab() == 1 { "tab on" } else { "tab" }, onclick: move |_| tab.set(1), "Atalhos" }
                 }

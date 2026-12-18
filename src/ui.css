@@ -22,6 +22,8 @@ h1 { font-size: 15px; font-weight: 600; letter-spacing: 0.01em; padding-bottom: 
 nav { display: flex; gap: 4px; }
 .tab { background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted); padding: 0 10px 10px; font: inherit; cursor: pointer; }
 .tab:hover { color: var(--text); }
+.tab.quit { order: 9; margin-left: 10px; }
+.tab.quit:hover { color: var(--err); }
 .tab.on { color: var(--text); border-bottom-color: var(--accent); }
 
 .status { --c: var(--muted); display: flex; align-items: center; gap: 14px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--c); border-radius: 6px; }
