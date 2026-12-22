@@ -34,6 +34,8 @@ const WM_FORCE_LOCAL: u32 = WM_APP + 1;
 const BUTTON_MASK: u32 = 0x0FFF; // botoes + roda no formato Raw Input
 /// Marca nos eventos de mouse que o Horus injeta (o Raw Input devolve esse valor).
 const HORUS_INJECTED: usize = 0x484F_5255;
+/// Eventos de teste (mouse_event com esta marca) contam como mouse fisico nos ganchos.
+const TEST_PHYSICAL: usize = 0x5445_5354;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode { Local, Send, Recv, Link, Dual }
@@ -89,7 +91,10 @@ struct State {
     steering: bool, // modo 2 cursores: tecla segurada = o mouse daqui mexe so o cursor do outro PC
     two_cursors: bool, // vai e volta: o mouse que chega do outro PC vira um 2o cursor (o daqui continua livre)
     ghost_on: bool,    // o 2o cursor do outro PC esta na tela agora
-    ghost_drag: Option<(i32, i32)>, // botao esquerdo do 2o cursor apertado: onde o cursor daqui estava
+    ghost_drag: Option<(i32, i32)>, // 2o cursor com botao apertado: onde o cursor daqui esta (ele continua andando)
+    ghost_btns: u32,                // botoes do 2o cursor apertados agora (1 esq, 2 dir, 4 meio)
+    main_ov: HWND,                  // desenho do cursor daqui enquanto o real esta emprestado ao vermelho
+    hold_hook: Option<HHOOK>,
 }
 
 /// Atalho: mods = 1 shift, 2 ctrl, 4 alt (mesmo formato do controle de atalho do Windows).
@@ -228,7 +233,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, ghost_btns: 0, main_ov: HWND::default(), hold_hook: None, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -326,12 +331,18 @@ pub fn engine_main() -> Result<()> {
         )?;
         SetLayeredWindowAttributes(overlay, COLORREF(0), 0, LWA_COLORKEY)?;
         let _ = ShowWindow(overlay, SW_HIDE);
+        let main_ov = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            ocls, w!(""), WS_POPUP, 400, 400, CURSOR_SIZE, CURSOR_SIZE, None, None, Some(hinst.into()), None,
+        )?;
+        SetLayeredWindowAttributes(main_ov, COLORREF(0), 0, LWA_COLORKEY)?;
+        let _ = ShowWindow(main_ov, SW_HIDE);
 
         let touch_ok = InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE).is_ok();
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
         st(|s| {
-            s.mode = mode; s.hwnd = hwnd; s.overlay = overlay; s.touch_ok = touch_ok;
+            s.mode = mode; s.hwnd = hwnd; s.overlay = overlay; s.main_ov = main_ov; s.touch_ok = touch_ok;
             s.screen = (sw, sh); s.pos2 = (sw / 2, sh / 2); s.side = side;
         });
         // atalhos (configuraveis pela aba "Atalhos" da janela; lidos do config.ini)
@@ -451,15 +462,20 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         if m == WM_PAINT {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut ps);
-            let brush = CreateSolidBrush(COLORREF(0x0000_00FF));
+            let main = h == st(|s| s.main_ov);
+            let brush = CreateSolidBrush(COLORREF(if main { 0x00FF_FFFF } else { 0x0000_00FF }));
+            let pen = CreatePen(PS_SOLID, 1, COLORREF(if main { 0x0020_2020 } else { 0x0000_00FF }));
             let old = SelectObject(dc, brush.into());
+            let oldp = SelectObject(dc, pen.into());
             let pts = [
                 POINT { x: 0, y: 0 },
                 POINT { x: 0, y: CURSOR_SIZE - 2 },
                 POINT { x: (CURSOR_SIZE as f32 * 0.7) as i32, y: (CURSOR_SIZE as f32 * 0.7) as i32 },
             ];
             let _ = Polygon(dc, &pts);
+            SelectObject(dc, oldp);
             SelectObject(dc, old);
+            let _ = DeleteObject(pen.into());
             let _ = DeleteObject(brush.into());
             let _ = EndPaint(h, &ps);
             return LRESULT(0);
@@ -516,7 +532,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                         if st(|s| s.ghost_on) {
                             move_overlay(); // mantem o cursor vermelho por cima de janelas que viraram "sempre visivel"
                         }
-                        if CURSOR_HIDDEN.load(Ordering::SeqCst) && st(|s| s.ctl != Ctl::Remote) {
+                        if CURSOR_HIDDEN.load(Ordering::SeqCst) && st(|s| s.ctl != Ctl::Remote && s.ghost_drag.is_none()) {
                             show_cursor();
                         }
                     }
@@ -1387,7 +1403,8 @@ unsafe fn handle_msg(m: Msg) {
                 let (x, y) = entry_point(if far { side.flip() } else { side }, r);
                 if st(|s| s.two_cursors) {
                     // o mouse do outro PC vira um 2o cursor; o cursor daqui fica onde esta
-                    st(|s| { s.pos2 = (x, y); s.ghost_on = true; s.ghost_drag = None; });
+                    ghost_release_all();
+                    st(|s| { s.pos2 = (x, y); s.ghost_on = true; });
                     println!("[2o cursor] o mouse do outro PC chegou aqui (cursor vermelho)");
                     move_overlay();
                 } else {
@@ -1428,7 +1445,8 @@ unsafe fn handle_msg(m: Msg) {
                 st(|s| { s.ctl = Ctl::Controlled; s.armed = false; s.arm_from = None; });
                 let (x, y) = clamp_own((x, y), (x, y));
                 if st(|s| s.two_cursors) {
-                    st(|s| { s.pos2 = (x, y); s.ghost_on = true; s.ghost_drag = None; });
+                    ghost_release_all();
+                    st(|s| { s.pos2 = (x, y); s.ghost_on = true; });
                     println!("[2o cursor] o mouse do outro PC chegou aqui (cursor vermelho)");
                     move_overlay();
                 } else {
@@ -1585,7 +1603,7 @@ unsafe extern "system" fn ms_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code >= 0 {
             let info = &*(l.0 as *const MSLLHOOKSTRUCT);
-            if info.flags & 1 == 0 {
+            if info.flags & 1 == 0 || info.dwExtraInfo == TEST_PHYSICAL {
                 return LRESULT(1); // engole mouse fisico enquanto controla o outro PC
             }
         }
@@ -1784,37 +1802,123 @@ unsafe fn toggle_sending(hwnd: HWND) {
     }
 }
 
-/// Botoes do 2o cursor: o Windows so tem um cursor de verdade, entao o clique e feito com o
-/// cursor real visitando o ponto do vermelho. No clique esquerdo ele fica la enquanto o botao
-/// estiver apertado (assim arrastar funciona) e volta para onde estava ao soltar.
+/// Botoes do 2o cursor. O Windows so tem um cursor de verdade, entao enquanto algum botao do
+/// vermelho estiver apertado o cursor real fica emprestado a ele (no ponto do vermelho, ate
+/// soltar: assim segurar, arrastar e o menu do botao direito funcionam). O cursor daqui some e
+/// no lugar dele aparece um desenho que continua andando com o seu mouse; ao soltar, o cursor
+/// real volta para onde o desenho esta. So os cliques do seu mouse esperam o vermelho soltar.
 unsafe fn ghost_buttons(flags: u32, data: u16) {
     unsafe {
-        let pos = st(|s| s.pos2);
-        if flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 && st(|s| s.ghost_drag.is_none()) {
-            let mut old = POINT::default();
-            let _ = GetCursorPos(&mut old);
-            st(|s| s.ghost_drag = Some((old.x, old.y)));
-            let _ = SetCursorPos(pos.0, pos.1);
-            send_buttons(RI_MOUSE_LEFT_BUTTON_DOWN, 0);
+        let downs = [(RI_MOUSE_LEFT_BUTTON_DOWN, 1u32), (RI_MOUSE_RIGHT_BUTTON_DOWN, 2), (RI_MOUSE_MIDDLE_BUTTON_DOWN, 4)];
+        let ups = [(RI_MOUSE_LEFT_BUTTON_UP, 1u32), (RI_MOUSE_RIGHT_BUTTON_UP, 2), (RI_MOUSE_MIDDLE_BUTTON_UP, 4)];
+        for (f, bit) in downs {
+            if flags & f != 0 && st(|s| s.ghost_btns & bit == 0) {
+                begin_hold();
+                let pos = st(|s| { s.ghost_btns |= bit; s.pos2 });
+                let _ = SetCursorPos(pos.0, pos.1);
+                send_buttons(f, 0);
+            }
         }
-        let other = flags & BUTTON_MASK & !(RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP);
-        if other != 0 {
-            teleport_event(pos, other, data);
+        let wheel = flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL);
+        if wheel != 0 {
+            if st(|s| s.ghost_drag.is_some()) {
+                send_buttons(wheel, data);
+            } else {
+                teleport_event(st(|s| s.pos2), wheel, data);
+            }
         }
-        if flags & RI_MOUSE_LEFT_BUTTON_UP != 0 {
-            ghost_left_up();
+        for (f, bit) in ups {
+            if flags & f != 0 && st(|s| s.ghost_btns & bit != 0) {
+                let pos = st(|s| { s.ghost_btns &= !bit; s.pos2 });
+                let _ = SetCursorPos(pos.0, pos.1);
+                send_buttons(f, 0);
+            }
+        }
+        if st(|s| s.ghost_btns == 0) {
+            end_hold();
         }
     }
 }
 
-unsafe fn ghost_left_up() {
+/// Empresta o cursor real ao vermelho (se ainda nao emprestado).
+unsafe fn begin_hold() {
     unsafe {
-        let (pos, drag) = st(|s| (s.pos2, s.ghost_drag.take()));
-        let _ = SetCursorPos(pos.0, pos.1);
-        send_buttons(RI_MOUSE_LEFT_BUTTON_UP, 0);
-        if let Some((x, y)) = drag {
-            let _ = SetCursorPos(x, y);
+        if st(|s| s.ghost_drag.is_some()) {
+            return;
         }
+        let mut old = POINT::default();
+        let _ = GetCursorPos(&mut old);
+        st(|s| s.ghost_drag = Some((old.x, old.y)));
+        move_main_overlay();
+        hide_cursor();
+        let hi = HINSTANCE(HINST.load(Ordering::SeqCst) as *mut _);
+        let h = SetWindowsHookExW(WH_MOUSE_LL, Some(hold_proc), Some(hi), 0).ok();
+        st(|s| s.hold_hook = h);
+    }
+}
+
+/// Devolve o cursor real para onde o seu mouse esta.
+unsafe fn end_hold() {
+    unsafe {
+        let (home, hook, mo) = st(|s| (s.ghost_drag.take(), s.hold_hook.take(), s.main_ov));
+        if let Some(h) = hook {
+            let _ = UnhookWindowsHookEx(h);
+        }
+        if let Some((x, y)) = home {
+            let _ = SetCursorPos(x, y);
+            let _ = ShowWindow(mo, SW_HIDE);
+            if st(|s| s.ctl) != Ctl::Remote {
+                show_cursor();
+            }
+        }
+    }
+}
+
+/// Solta todos os botoes do vermelho (ele saiu da tela, ou entrou de novo).
+unsafe fn ghost_release_all() {
+    unsafe {
+        let btns = st(|s| s.ghost_btns);
+        if btns != 0 {
+            let mut f = 0;
+            if btns & 1 != 0 { f |= RI_MOUSE_LEFT_BUTTON_UP; }
+            if btns & 2 != 0 { f |= RI_MOUSE_RIGHT_BUTTON_UP; }
+            if btns & 4 != 0 { f |= RI_MOUSE_MIDDLE_BUTTON_UP; }
+            ghost_buttons(f, 0);
+        }
+        end_hold();
+    }
+}
+
+unsafe fn move_main_overlay() {
+    unsafe {
+        let (mo, home) = st(|s| (s.main_ov, s.ghost_drag));
+        if let Some((x, y)) = home {
+            let _ = SetWindowPos(mo, Some(HWND_TOPMOST), x, y, CURSOR_SIZE, CURSOR_SIZE, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+}
+
+/// Enquanto o cursor real esta com o vermelho: o seu mouse move o desenho do seu cursor
+/// (nao o real), e os cliques dele esperam o vermelho soltar.
+unsafe extern "system" fn hold_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 {
+            let info = &*(l.0 as *const MSLLHOOKSTRUCT);
+            if info.flags & 1 == 0 {
+                if w.0 as u32 == WM_MOUSEMOVE {
+                    let mut cur = POINT::default();
+                    let _ = GetCursorPos(&mut cur);
+                    let (dx, dy) = (info.pt.x - cur.x, info.pt.y - cur.y);
+                    if let Some(h) = st(|s| s.ghost_drag) {
+                        let c = clamp_own(h, (h.0 + dx, h.1 + dy));
+                        st(|s| s.ghost_drag = Some(c));
+                        move_main_overlay();
+                    }
+                }
+                return LRESULT(1);
+            }
+        }
+        CallNextHookEx(None, code, w, l)
     }
 }
 
@@ -1825,9 +1929,7 @@ unsafe fn end_ghost(why: &str) {
         if !on {
             return;
         }
-        if st(|s| s.ghost_drag.is_some()) {
-            ghost_left_up();
-        }
+        ghost_release_all();
         st(|s| s.ghost_on = false);
         let _ = ShowWindow(ov, SW_HIDE);
         println!("[2o cursor] saiu da tela: {why}");

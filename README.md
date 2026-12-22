@@ -92,9 +92,12 @@ confiança e com senha forte.
 ## Dois cursores no vai e volta
 
 Com a opcao `Dois cursores` ligada (padrao), o mouse que atravessa a borda aparece no outro PC como um
-cursor vermelho proprio, e o mouse de la continua mexendo o cursor de la. Os cliques do cursor vermelho sao feitos
-no ponto dele: o cursor de la visita esse ponto so durante o clique (ou o arraste) e volta. Enquanto o mouse esta no
-outro PC, o cursor do PC de origem some da tela e volta quando o mouse volta.
+cursor vermelho, e o mouse daquele PC continua livre. O Windows so tem um cursor de verdade para os
+programas, entao enquanto um botao do vermelho estiver apertado (esquerdo, direito ou do meio) o
+cursor real fica com ele: clicar, segurar, arrastar e o menu do botao direito funcionam no ponto do
+vermelho. Nesse tempo o cursor do PC aparece como um desenho branco que continua andando com o
+mouse dele, e volta a ser o cursor real quando o vermelho solta. So os cliques do mouse do PC
+esperam o vermelho soltar; nao da para os dois clicarem exatamente ao mesmo tempo.
 
 ## Iniciar com o Windows
 
