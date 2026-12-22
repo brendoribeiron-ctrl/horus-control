@@ -80,6 +80,8 @@ struct State {
     local_acc: (i32, std::time::Instant), // movimento fisico local acumulado (retomar controle)
     incoming: Option<Incoming>, // arquivos chegando do outro PC
     steering: bool, // modo 2 cursores: tecla segurada = o mouse daqui mexe so o cursor do outro PC
+    two_cursors: bool, // vai e volta: o mouse que chega do outro PC vira um 2o cursor (o daqui continua livre)
+    ghost_on: bool,    // o 2o cursor do outro PC esta na tela agora
 }
 
 /// Atalho: mods = 1 shift, 2 ctrl, 4 alt (mesmo formato do controle de atalho do Windows).
@@ -102,6 +104,13 @@ const HK_KEYS: [&str; 5] = ["hk_ret", "hk_switch", "hk_quit", "hk_send", "hk_hol
 fn config_file() -> std::path::PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
     std::path::Path::new(&base).join("horus-control").join("config.ini")
+}
+
+/// Opcao "dois cursores" do vai e volta (ligada se nao estiver escrita no config.ini).
+fn load_two_cursors() -> bool {
+    std::fs::read_to_string(config_file())
+        .map(|t| !t.lines().any(|l| l.trim() == "two_cursors=0"))
+        .unwrap_or(true)
 }
 
 /// Le os atalhos do config.ini (a mesma configuracao da janela); o que faltar usa o padrao.
@@ -172,7 +181,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -245,6 +254,7 @@ pub fn engine_main() -> Result<()> {
     }
 
     unsafe {
+        show_cursor();
         let hinst = GetModuleHandleW(None)?;
         HINST.store(hinst.0 as isize, Ordering::SeqCst);
 
@@ -279,7 +289,7 @@ pub fn engine_main() -> Result<()> {
         });
         // atalhos (configuraveis pela aba "Atalhos" da janela; lidos do config.ini)
         let hk = load_hotkeys();
-        st(|s| s.hk = hk);
+        st(|s| { s.hk = hk; s.two_cursors = load_two_cursors(); });
         let (k_ret, k_switch, k_quit, k_send) = (hk[0], hk[1], hk[2], hk[3]);
         if RegisterHotKey(Some(hwnd), 1, to_mod(k_quit.mods), k_quit.vk).is_err() {
             println!("[aviso] {} (sair) ja esta em uso por outro programa", hk_name(k_quit));
@@ -331,6 +341,9 @@ pub fn engine_main() -> Result<()> {
                     let _ = RegisterHotKey(Some(hwnd), 4, to_mod(k_ret.mods), other);
                 }
                 let _ = RegisterHotKey(Some(hwnd), 5, to_mod(k_switch.mods), k_switch.vk);
+                if st(|s| s.two_cursors) {
+                    println!("Dois cursores: o mouse do outro PC aparece aqui como um cursor vermelho, e o mouse daqui continua livre.");
+                }
                 println!(
                     "Link: o outro PC fica no lado {}. Voltar ao PC de origem: {} (ou Ctrl+Alt+End). Alternar de PC: {}. Sair: {}.",
                     args[4], hk_name(k_ret), hk_name(k_switch), hk_name(k_quit)
@@ -351,6 +364,7 @@ pub fn engine_main() -> Result<()> {
         // limpeza: soltar teclas, tirar hooks
         release_all_keys();
         remove_hooks();
+        show_cursor();
     }
     Ok(())
 }
@@ -378,6 +392,7 @@ fn watchdog() {
         let last = LAST_TICK.load(Ordering::Relaxed);
         if last != 0 && now_ms().saturating_sub(last) > 5000 {
             println!("[erro] O programa travou por mais de 5s. Encerrando para liberar o mouse e o teclado.");
+            show_cursor();
             std::process::exit(3);
         }
     }
@@ -442,7 +457,15 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                 match w.0 {
                     1 => clipboard_tick(h),
                     2 => flush_move(),
-                    _ => tick(),
+                    _ => {
+                        tick();
+                        if st(|s| s.ghost_on && s.ctl != Ctl::Controlled) {
+                            end_ghost();
+                        }
+                        if CURSOR_HIDDEN.load(Ordering::SeqCst) && st(|s| s.ctl != Ctl::Remote) {
+                            show_cursor();
+                        }
+                    }
                 }
                 LRESULT(0)
             }
@@ -503,6 +526,38 @@ fn entry_point(side: Side, ratio: u16) -> (i32, i32) {
         Side::Right => (r - inset, t + (f * (b - t) as f32) as i32),
         Side::Top => (l + (f * (r - l) as f32) as i32, t + inset),
         Side::Bottom => (l + (f * (r - l) as f32) as i32, b - inset),
+    }
+}
+
+// ---------------------------------------------------------------- esconder o cursor
+
+const CURSOR_IDS: [u32; 14] = [32512, 32513, 32514, 32515, 32516, 32640, 32641, 32642, 32643, 32644, 32645, 32646, 32648, 32649];
+static CURSOR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enquanto o mouse esta no outro PC, o cursor daqui some (troca as setas do sistema por uma
+/// transparente), como se ele tivesse mesmo ido para la.
+unsafe fn hide_cursor() {
+    unsafe {
+        if CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let hinst = HINSTANCE(HINST.load(Ordering::SeqCst) as *mut _);
+        let and = [0xFFu8; 128];
+        let xor = [0u8; 128];
+        for id in CURSOR_IDS {
+            // o Windows fica com o cursor passado, entao cada seta ganha uma copia propria
+            if let Ok(c) = CreateCursor(Some(hinst), 0, 0, 32, 32, and.as_ptr() as _, xor.as_ptr() as _) {
+                let _ = SetSystemCursor(c, SYSTEM_CURSOR_ID(id));
+            }
+        }
+    }
+}
+
+/// Devolve as setas normais do sistema. Pode ser chamada sempre (tambem ao abrir e ao sair).
+pub fn show_cursor() {
+    CURSOR_HIDDEN.store(false, Ordering::SeqCst);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
     }
 }
 
@@ -660,6 +715,32 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
                     net::send(&Msg::Button((flags & BUTTON_MASK) as u16, data));
                 }
             }
+            Ctl::Controlled if st(|s| s.ghost_on) => {
+                // dois cursores: o mouse daqui segue livre neste PC. So se ele atravessar a borda
+                // e que vai para o outro PC (e o cursor de la volta para la).
+                if !connected || !relative || (dx == 0 && dy == 0) {
+                    return;
+                }
+                if GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 {
+                    return;
+                }
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                if !st(|s| s.armed) {
+                    if far_from_edge(side, p) && far_from_edge(side.flip(), p) {
+                        st(|s| s.armed = true);
+                    }
+                    return;
+                }
+                let near = at_edge(side, p, dx, dy);
+                if near || at_edge(side.flip(), p, dx, dy) {
+                    release_all_keys();
+                    end_ghost();
+                    st(|s| s.ctl = Ctl::Local);
+                    net::send(&Msg::Release); // o mouse de la volta para la
+                    enter_remote(ratio_of(side, p), !near);
+                }
+            }
             Ctl::Controlled => {
                 // o dono deste PC mexeu no mouse FISICO (movimento injetado nao gera Raw Input):
                 // retoma o controle e avisa o outro PC. Se o cursor ja esta na borda do outro PC,
@@ -702,6 +783,7 @@ unsafe fn enter_remote(ratio: u16, far: bool) {
         });
         net::send(&if far { Msg::EnterFar(ratio) } else { Msg::Enter(ratio) });
         install_hooks();
+        hide_cursor();
         SetTimer(Some(hwnd), 2, 8, None); // descarrega movimentos acumulados
         let name = hk_name(st(|s| s.hk[0]));
         println!("[controle] agora controlando o OUTRO PC. Volte com: {name}");
@@ -718,6 +800,7 @@ unsafe fn release_local_input() {
             return;
         }
         remove_hooks();
+        show_cursor();
         let hwnd = st(|s| {
             s.pend = (0, 0);
             s.mods = (false, false, false);
@@ -877,13 +960,14 @@ unsafe extern "system" fn pulse_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
 /// Ctrl+Alt+Pause/Break: devolve o controle ao PC de origem, de qualquer um dos dois lados.
 unsafe fn return_to_origin() {
     unsafe {
-        let (ctl, side) = st(|s| (s.ctl, s.side));
+        let ctl = st(|s| s.ctl);
         match ctl {
             // este PC esta mandando teclas/mouse para o outro: volta para ca
             Ctl::Remote => force_local(),
             // este PC esta sendo controlado: avisa o outro para pegar o cursor de volta
             Ctl::Controlled => {
                 release_all_keys();
+                end_ghost();
                 st(|s| s.ctl = Ctl::Local);
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
@@ -914,6 +998,7 @@ unsafe fn handle_msg(m: Msg) {
                 }
             }
             Msg::Disconnected => {
+                end_ghost();
                 st(|s| { s.connected = false; s.armed = false; s.incoming = None; });
                 println!("[rede] desconectado");
                 // SEMPRE solta o mouse e o teclado locais, em qualquer estado
@@ -942,7 +1027,13 @@ unsafe fn handle_msg(m: Msg) {
                 }
                 st(|s| { s.ctl = Ctl::Controlled; s.armed = false; });
                 let (x, y) = entry_point(if far { side.flip() } else { side }, r);
-                let _ = SetCursorPos(x, y);
+                if st(|s| s.two_cursors) {
+                    // o mouse do outro PC vira um 2o cursor; o cursor daqui fica onde esta
+                    st(|s| { s.pos2 = (x, y); s.ghost_on = true; s.touching = false; });
+                    move_overlay();
+                } else {
+                    let _ = SetCursorPos(x, y);
+                }
             }
             Msg::LeaveHome if mode == Mode::Link => {
                 if st(|s| s.ctl) == Ctl::Remote {
@@ -957,6 +1048,7 @@ unsafe fn handle_msg(m: Msg) {
             }
             Msg::Release if mode == Mode::Link => {
                 release_all_keys();
+                end_ghost();
                 // o outro PC mandou soltar: se este estava controlando, para; se estava
                 // sendo controlado, volta ao normal
                 if st(|s| s.ctl) == Ctl::Remote {
@@ -968,8 +1060,17 @@ unsafe fn handle_msg(m: Msg) {
             Msg::Move(dx, dy) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {
                 st(|s| s.last_remote = std::time::Instant::now());
                 let (dx, dy) = (dx as i32, dy as i32);
+                let ghost = st(|s| s.ghost_on);
                 let mut p = POINT::default();
-                let _ = GetCursorPos(&mut p);
+                if ghost {
+                    let g = st(|s| s.pos2);
+                    p = POINT { x: g.0, y: g.1 };
+                } else {
+                    let _ = GetCursorPos(&mut p);
+                }
+                if at_edge(side, p, dx, dy) || at_edge(side.flip(), p, dx, dy) {
+                    end_ghost();
+                }
                 if at_edge(side, p, dx, dy) {
                     release_all_keys();
                     st(|s| { s.ctl = Ctl::Local; s.armed = false; });
@@ -978,13 +1079,24 @@ unsafe fn handle_msg(m: Msg) {
                     release_all_keys();
                     st(|s| { s.ctl = Ctl::Local; s.armed = false; });
                     net::send(&Msg::LeaveFar(ratio_of(side, p)));
+                } else if ghost {
+                    let (l, t, r, b) = vscreen();
+                    st(|s| s.pos2 = ((p.x + dx).clamp(l, r), (p.y + dy).clamp(t, b)));
+                    move_overlay();
+                    if st(|s| s.touching) {
+                        inject_touch(POINTER_FLAG_UPDATE);
+                    }
                 } else {
                     let (l, t, r, b) = vscreen();
                     let _ = SetCursorPos((p.x + dx).clamp(l, r), (p.y + dy).clamp(t, b));
                 }
             }
             Msg::Button(f, d) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {
-                send_buttons(f as u32, d);
+                if st(|s| s.ghost_on) {
+                    apply_mouse2(0, 0, f as u32, d, true); // clique no ponto do 2o cursor
+                } else {
+                    send_buttons(f as u32, d);
+                }
             }
             Msg::Key(vk, sc, fl) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {
                 inject_key(vk, sc, fl);
@@ -1261,6 +1373,21 @@ unsafe fn toggle_sending(hwnd: HWND) {
             st(|s| s.sending = false);
             println!("Envio DESLIGADO: o mouse voltou a controlar este PC.");
         }
+    }
+}
+
+/// Tira o 2o cursor do outro PC da tela (solta o toque se estava apertado).
+unsafe fn end_ghost() {
+    unsafe {
+        let (on, touching, ov) = st(|s| (s.ghost_on, s.touching, s.overlay));
+        if !on {
+            return;
+        }
+        if touching {
+            inject_touch(POINTER_FLAG_UP);
+        }
+        st(|s| { s.ghost_on = false; s.touching = false; });
+        let _ = ShowWindow(ov, SW_HIDE);
     }
 }
 

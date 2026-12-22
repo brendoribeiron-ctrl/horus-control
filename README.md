@@ -79,6 +79,13 @@ Gera um único arquivo: `target/release/horus-control.exe`.
 Este programa permite que outro computador digite e clique neste. Use só em redes de
 confiança e com senha forte.
 
+## Dois cursores no vai e volta
+
+Com a opcao `Dois cursores` ligada (padrao), o mouse que atravessa a borda aparece no outro PC como um
+cursor vermelho proprio, e o mouse de la continua mexendo o cursor de la. O clique esquerdo do cursor
+vermelho e feito como toque; direito, meio e roda funcionam no ponto dele. Enquanto o mouse esta no
+outro PC, o cursor do PC de origem some da tela e volta quando o mouse volta.
+
 ## Atualizar
 
 Na janela, `Procurar atualizacao` consulta o release mais recente no GitHub; `Atualizar agora`

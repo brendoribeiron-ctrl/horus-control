@@ -91,6 +91,7 @@ fn stop_engine() {
         let _ = c.kill();
         let _ = c.wait();
     }
+    crate::engine::show_cursor();
 }
 
 fn start_engine(mode: usize, ip: &str, port: &str, pass: &str, side: u8) -> Result<(), String> {
@@ -156,13 +157,14 @@ struct Cfg {
     pass: String,
     side: u8,
     auto: bool,
+    two: bool, // vai e volta: o mouse que chega do outro PC vira um 2o cursor
     hk: [Hk; 5],
 }
 
 impl Cfg {
     fn load() -> Option<Cfg> {
         let txt = std::fs::read_to_string(config_path()).ok()?;
-        let mut c = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, hk: DEFAULT_HK };
+        let mut c = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, hk: DEFAULT_HK };
         for line in txt.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
@@ -172,6 +174,7 @@ impl Cfg {
                 "pass" => c.pass = v.into(),
                 "side" => c.side = v.parse::<u8>().unwrap_or(1).min(3),
                 "auto" => c.auto = v == "1",
+                "two_cursors" => c.two = v != "0",
                 other => {
                     if let (Some(i), Some((m, vk))) = (HK_KEYS.iter().position(|x| *x == other), v.split_once(':')) {
                         if let (Ok(m), Ok(vk)) = (m.parse::<u32>(), vk.parse::<u32>()) {
@@ -192,8 +195,8 @@ impl Cfg {
             let _ = std::fs::create_dir_all(d);
         }
         let mut t = format!(
-            "mode={}\nip={}\nport={}\npass={}\nside={}\nauto={}\n",
-            self.mode, self.ip, self.port, self.pass, self.side, self.auto as u8
+            "mode={}\nip={}\nport={}\npass={}\nside={}\nauto={}\ntwo_cursors={}\n",
+            self.mode, self.ip, self.port, self.pass, self.side, self.auto as u8, self.two as u8
         );
         for (k, h) in HK_KEYS.iter().zip(self.hk.iter()) {
             t += &format!("{k}={}:{}\n", h.mods, h.vk);
@@ -363,6 +366,7 @@ fn tray_icon_image() -> (Vec<u8>, u32, u32) {
 
 pub fn run() {
     crate::updater::cleanup();
+    crate::engine::show_cursor();
     let (tx, rx) = unbounded_channel();
     let _ = TX.set(tx);
     *RX.lock().unwrap() = Some(rx);
@@ -390,7 +394,7 @@ pub fn run() {
 
 fn app() -> Element {
     let saved = use_hook(Cfg::load);
-    let start_cfg = saved.clone().unwrap_or(Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, hk: DEFAULT_HK });
+    let start_cfg = saved.clone().unwrap_or(Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, hk: DEFAULT_HK });
 
     let mut mode = use_signal(|| start_cfg.mode);
     let mut ip = use_signal(|| start_cfg.ip.clone());
@@ -398,6 +402,7 @@ fn app() -> Element {
     let mut pass = use_signal(|| start_cfg.pass.clone());
     let mut side = use_signal(|| start_cfg.side);
     let mut auto = use_signal(|| start_cfg.auto);
+    let mut two = use_signal(|| start_cfg.two);
     let mut hk = use_signal(|| start_cfg.hk);
 
     let mut tab = use_signal(|| 0usize);
@@ -414,7 +419,7 @@ fn app() -> Element {
 
     // grava a configuracao sempre que algo muda
     use_effect(move || {
-        Cfg { mode: mode(), ip: ip(), port: port(), pass: pass(), side: side(), auto: auto(), hk: hk() }.save();
+        Cfg { mode: mode(), ip: ip(), port: port(), pass: pass(), side: side(), auto: auto(), two: two(), hk: hk() }.save();
     });
 
     // bandeja: abrir, iniciar/parar, sair
@@ -461,7 +466,7 @@ fn app() -> Element {
                 }
             }
         }
-        Cfg { mode: mode(), ip: ip(), port: port(), pass: pass(), side: side(), auto: auto(), hk: h }.save();
+        Cfg { mode: mode(), ip: ip(), port: port(), pass: pass(), side: side(), auto: auto(), two: two(), hk: h }.save();
         match start_engine(mode(), &ip(), &port(), &pass(), side()) {
             Ok(()) => {
                 running.set(true);
@@ -492,6 +497,7 @@ fn app() -> Element {
         while let Some(ev) = rx.recv().await {
             match ev {
                 Ev::Died => {
+                    crate::engine::show_cursor(); // se o motor caiu com o cursor escondido
                     stop_engine();
                     running.set(false);
                     st.set(status("err", "O motor parou", "O programa de fundo fechou sozinho. Veja o registro abaixo."));
@@ -636,6 +642,15 @@ fn app() -> Element {
                                 }
                                 div { class: "me", style: "grid-area: c", "Este PC" }
                             }
+                        }
+                        label { class: "check",
+                            input {
+                                r#type: "checkbox",
+                                disabled: running(),
+                                checked: two(),
+                                onchange: move |e| two.set(e.checked()),
+                            }
+                            span { "Dois cursores: o mouse que vem do outro PC aparece aqui como um cursor vermelho, e o mouse deste PC continua livre" }
                         }
                     }
 
