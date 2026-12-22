@@ -32,6 +32,8 @@ const CURSOR_SIZE: i32 = 20;
 const WM_NET: u32 = WM_APP;
 const WM_FORCE_LOCAL: u32 = WM_APP + 1;
 const BUTTON_MASK: u32 = 0x0FFF; // botoes + roda no formato Raw Input
+/// Marca nos eventos de mouse que o Horus injeta (o Raw Input devolve esse valor).
+const HORUS_INJECTED: usize = 0x484F_5255;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode { Local, Send, Recv, Link, Dual }
@@ -82,6 +84,7 @@ struct State {
     steering: bool, // modo 2 cursores: tecla segurada = o mouse daqui mexe so o cursor do outro PC
     two_cursors: bool, // vai e volta: o mouse que chega do outro PC vira um 2o cursor (o daqui continua livre)
     ghost_on: bool,    // o 2o cursor do outro PC esta na tela agora
+    ghost_drag: Option<(i32, i32)>, // botao esquerdo do 2o cursor apertado: onde o cursor daqui estava
 }
 
 /// Atalho: mods = 1 shift, 2 ctrl, 4 alt (mesmo formato do controle de atalho do Windows).
@@ -181,7 +184,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -460,7 +463,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     _ => {
                         tick();
                         if st(|s| s.ghost_on && s.ctl != Ctl::Controlled) {
-                            end_ghost();
+                            end_ghost("estado de controle mudou");
+                        }
+                        if st(|s| s.ghost_on) {
+                            move_overlay(); // mantem o cursor vermelho por cima de janelas que viraram "sempre visivel"
                         }
                         if CURSOR_HIDDEN.load(Ordering::SeqCst) && st(|s| s.ctl != Ctl::Remote) {
                             show_cursor();
@@ -598,6 +604,9 @@ unsafe fn on_raw_input(hri: HRAWINPUT) {
         }
         let dev = raw.header.hDevice.0 as isize;
         let mouse = raw.data.mouse;
+        if mouse.ulExtraInformation == HORUS_INJECTED as u32 {
+            return; // clique que o proprio Horus injetou: nao reenviar (evita eco)
+        }
         let flags = mouse.Anonymous.Anonymous.usButtonFlags as u32;
         let data = mouse.Anonymous.Anonymous.usButtonData;
         let (dx, dy) = (mouse.lLastX, mouse.lLastY);
@@ -735,7 +744,7 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
                 let near = at_edge(side, p, dx, dy);
                 if near || at_edge(side.flip(), p, dx, dy) {
                     release_all_keys();
-                    end_ghost();
+                    end_ghost("o mouse deste PC atravessou a borda");
                     st(|s| s.ctl = Ctl::Local);
                     net::send(&Msg::Release); // o mouse de la volta para la
                     enter_remote(ratio_of(side, p), !near);
@@ -967,7 +976,7 @@ unsafe fn return_to_origin() {
             // este PC esta sendo controlado: avisa o outro para pegar o cursor de volta
             Ctl::Controlled => {
                 release_all_keys();
-                end_ghost();
+                end_ghost("atalho de voltar apertado neste PC");
                 st(|s| s.ctl = Ctl::Local);
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
@@ -998,7 +1007,7 @@ unsafe fn handle_msg(m: Msg) {
                 }
             }
             Msg::Disconnected => {
-                end_ghost();
+                end_ghost("conexao perdida");
                 st(|s| { s.connected = false; s.armed = false; s.incoming = None; });
                 println!("[rede] desconectado");
                 // SEMPRE solta o mouse e o teclado locais, em qualquer estado
@@ -1029,7 +1038,8 @@ unsafe fn handle_msg(m: Msg) {
                 let (x, y) = entry_point(if far { side.flip() } else { side }, r);
                 if st(|s| s.two_cursors) {
                     // o mouse do outro PC vira um 2o cursor; o cursor daqui fica onde esta
-                    st(|s| { s.pos2 = (x, y); s.ghost_on = true; s.touching = false; });
+                    st(|s| { s.pos2 = (x, y); s.ghost_on = true; s.ghost_drag = None; });
+                    println!("[2o cursor] o mouse do outro PC chegou aqui (cursor vermelho)");
                     move_overlay();
                 } else {
                     let _ = SetCursorPos(x, y);
@@ -1048,7 +1058,7 @@ unsafe fn handle_msg(m: Msg) {
             }
             Msg::Release if mode == Mode::Link => {
                 release_all_keys();
-                end_ghost();
+                end_ghost("o outro PC pegou o mouse de volta");
                 // o outro PC mandou soltar: se este estava controlando, para; se estava
                 // sendo controlado, volta ao normal
                 if st(|s| s.ctl) == Ctl::Remote {
@@ -1069,7 +1079,7 @@ unsafe fn handle_msg(m: Msg) {
                     let _ = GetCursorPos(&mut p);
                 }
                 if at_edge(side, p, dx, dy) || at_edge(side.flip(), p, dx, dy) {
-                    end_ghost();
+                    end_ghost("voltou pela borda");
                 }
                 if at_edge(side, p, dx, dy) {
                     release_all_keys();
@@ -1083,8 +1093,9 @@ unsafe fn handle_msg(m: Msg) {
                     let (l, t, r, b) = vscreen();
                     st(|s| s.pos2 = ((p.x + dx).clamp(l, r), (p.y + dy).clamp(t, b)));
                     move_overlay();
-                    if st(|s| s.touching) {
-                        inject_touch(POINTER_FLAG_UPDATE);
+                    if st(|s| s.ghost_drag.is_some()) {
+                        let g = st(|s| s.pos2);
+                        let _ = SetCursorPos(g.0, g.1); // arrastando: o cursor real segue o vermelho
                     }
                 } else {
                     let (l, t, r, b) = vscreen();
@@ -1093,7 +1104,7 @@ unsafe fn handle_msg(m: Msg) {
             }
             Msg::Button(f, d) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {
                 if st(|s| s.ghost_on) {
-                    apply_mouse2(0, 0, f as u32, d, true); // clique no ponto do 2o cursor
+                    ghost_buttons(f as u32, d); // clique no ponto do 2o cursor
                 } else {
                     send_buttons(f as u32, d);
                 }
@@ -1298,7 +1309,7 @@ unsafe fn send_buttons(flags: u32, data: u16) {
             let input = INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: d, dwFlags: f, time: 0, dwExtraInfo: 0 },
+                    mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: d, dwFlags: f, time: 0, dwExtraInfo: HORUS_INJECTED },
                 },
             };
             SendInput(&[input], size_of::<INPUT>() as i32);
@@ -1376,18 +1387,53 @@ unsafe fn toggle_sending(hwnd: HWND) {
     }
 }
 
-/// Tira o 2o cursor do outro PC da tela (solta o toque se estava apertado).
-unsafe fn end_ghost() {
+/// Botoes do 2o cursor: o Windows so tem um cursor de verdade, entao o clique e feito com o
+/// cursor real visitando o ponto do vermelho. No clique esquerdo ele fica la enquanto o botao
+/// estiver apertado (assim arrastar funciona) e volta para onde estava ao soltar.
+unsafe fn ghost_buttons(flags: u32, data: u16) {
     unsafe {
-        let (on, touching, ov) = st(|s| (s.ghost_on, s.touching, s.overlay));
+        let pos = st(|s| s.pos2);
+        if flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 && st(|s| s.ghost_drag.is_none()) {
+            let mut old = POINT::default();
+            let _ = GetCursorPos(&mut old);
+            st(|s| s.ghost_drag = Some((old.x, old.y)));
+            let _ = SetCursorPos(pos.0, pos.1);
+            send_buttons(RI_MOUSE_LEFT_BUTTON_DOWN, 0);
+        }
+        let other = flags & BUTTON_MASK & !(RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP);
+        if other != 0 {
+            teleport_event(pos, other, data);
+        }
+        if flags & RI_MOUSE_LEFT_BUTTON_UP != 0 {
+            ghost_left_up();
+        }
+    }
+}
+
+unsafe fn ghost_left_up() {
+    unsafe {
+        let (pos, drag) = st(|s| (s.pos2, s.ghost_drag.take()));
+        let _ = SetCursorPos(pos.0, pos.1);
+        send_buttons(RI_MOUSE_LEFT_BUTTON_UP, 0);
+        if let Some((x, y)) = drag {
+            let _ = SetCursorPos(x, y);
+        }
+    }
+}
+
+/// Tira o 2o cursor do outro PC da tela (solta o botao se estava apertado) e diz o motivo no registro.
+unsafe fn end_ghost(why: &str) {
+    unsafe {
+        let (on, ov) = st(|s| (s.ghost_on, s.overlay));
         if !on {
             return;
         }
-        if touching {
-            inject_touch(POINTER_FLAG_UP);
+        if st(|s| s.ghost_drag.is_some()) {
+            ghost_left_up();
         }
-        st(|s| { s.ghost_on = false; s.touching = false; });
+        st(|s| s.ghost_on = false);
         let _ = ShowWindow(ov, SW_HIDE);
+        println!("[2o cursor] saiu da tela: {why}");
     }
 }
 
