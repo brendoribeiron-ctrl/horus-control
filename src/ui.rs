@@ -127,6 +127,7 @@ struct Cfg {
     side: u8,
     auto: bool,
     two: bool, // vai e volta: o mouse que chega do outro PC vira um 2o cursor
+    direct: bool, // clique simultaneo do 2o cursor nas janelas em que funciona
     remote: String,              // monitores do outro PC: x,y,w,h;...
     layout: Option<(i32, i32)>,  // origem da tela do outro PC nas coordenadas daqui
     rev: u32,                    // sobe a cada arrumacao feita pelo usuario
@@ -136,7 +137,7 @@ struct Cfg {
 impl Cfg {
     fn load() -> Option<Cfg> {
         let txt = std::fs::read_to_string(config_path()).ok()?;
-        let mut c = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, remote: String::new(), layout: None, rev: 0, hk: DEFAULT_HK };
+        let mut c = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, hk: DEFAULT_HK };
         for line in txt.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
@@ -147,6 +148,7 @@ impl Cfg {
                 "side" => c.side = v.parse::<u8>().unwrap_or(1).min(3),
                 "auto" => c.auto = v == "1",
                 "two_cursors" => c.two = v != "0",
+                "direct_click" => c.direct = v != "0",
                 "remote_mons" => c.remote = v.into(),
                 "layout_rev" => c.rev = v.parse().unwrap_or(0),
                 "layout" => {
@@ -175,8 +177,8 @@ impl Cfg {
             let _ = std::fs::create_dir_all(d);
         }
         let mut t = format!(
-            "mode={}\nip={}\nport={}\npass={}\nside={}\nauto={}\ntwo_cursors={}\n",
-            self.mode, self.ip, self.port, self.pass, self.side, self.auto as u8, self.two as u8
+            "mode={}\nip={}\nport={}\npass={}\nside={}\nauto={}\ntwo_cursors={}\ndirect_click={}\n",
+            self.mode, self.ip, self.port, self.pass, self.side, self.auto as u8, self.two as u8, self.direct as u8
         );
         t += &format!("remote_mons={}\n", self.remote);
         if let Some((x, y)) = self.layout {
@@ -387,6 +389,8 @@ struct CfgDto {
     side: u8,
     auto: bool,
     two: bool,
+    #[serde(default = "yes")]
+    direct: bool,
     remote: Vec<[i32; 4]>,
     layout: Option<[i32; 2]>,
     #[serde(default)]
@@ -394,11 +398,15 @@ struct CfgDto {
     hk: Vec<HkDto>,
 }
 
+fn yes() -> bool {
+    true
+}
+
 impl CfgDto {
     fn from_cfg(c: &Cfg) -> Self {
         CfgDto {
             mode: c.mode, ip: c.ip.clone(), port: c.port.clone(), pass: c.pass.clone(), side: c.side,
-            auto: c.auto, two: c.two,
+            auto: c.auto, two: c.two, direct: c.direct,
             remote: c.remote.split(';').filter_map(|m| { let n: Vec<i32> = m.split(',').filter_map(|x| x.trim().parse().ok()).collect(); (n.len() == 4).then(|| [n[0], n[1], n[2], n[3]]) }).collect(),
             layout: c.layout.map(|(x, y)| [x, y]),
             rev: c.rev,
@@ -414,7 +422,7 @@ impl CfgDto {
         }
         Cfg {
             mode: self.mode.min(4), ip: self.ip.clone(), port: self.port.clone(), pass: self.pass.clone(),
-            side: self.side.min(3), auto: self.auto, two: self.two,
+            side: self.side.min(3), auto: self.auto, two: self.two, direct: self.direct,
             remote: self.remote.iter().take(16).filter(|m| m[2] > 0 && m[3] > 0).map(|m| format!("{},{},{},{}", m[0], m[1], m[2], m[3])).collect::<Vec<_>>().join(";"),
             layout: self.layout.map(|l| (l[0], l[1])),
             rev: self.rev,
@@ -435,7 +443,7 @@ struct Init {
 
 #[tauri::command]
 fn init() -> Init {
-    let defaults = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, remote: String::new(), layout: None, rev: 0, hk: DEFAULT_HK };
+    let defaults = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, hk: DEFAULT_HK };
     let saved = Cfg::load();
     Init {
         cfg: CfgDto::from_cfg(saved.as_ref().unwrap_or(&defaults)),

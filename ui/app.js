@@ -210,7 +210,7 @@ async function render() {
   $("port").disabled = running || !net;
   $("pass").disabled = running || !net;
   $("ip-label").textContent = m === 2 ? "IP do outro PC" : m === 1 || !net ? "IP do outro PC (nao usado)" : "IP do outro PC (opcional)";
-  $("conn-note").textContent = !net ? "Este modo nao usa rede." : m === 2 ? "Rode ipconfig no outro PC e use o IPv4." : "Um PC fica sem IP (espera) e o outro usa o IP dele.";
+  $("conn-note").textContent = !net ? "Este modo nao usa rede." : m === 2 ? "Rode ipconfig no outro PC e use o IPv4." : "Um PC sem IP espera; o outro usa o IP dele.";
 
   $("c-mon").classList.toggle("off", m !== 0);
   $("mon-add").disabled = fromNet;
@@ -219,6 +219,8 @@ async function render() {
 
   $("o-two").classList.toggle("off", m !== 0 || running);
   $("two").checked = cfg.two;
+  $("o-direct").classList.toggle("off", m !== 0 || !cfg.two);
+  $("direct").checked = cfg.direct;
   $("auto").checked = cfg.auto;
 
   const hks = $("hks");
@@ -369,7 +371,8 @@ function bind() {
   $("port").oninput = (e) => { cfg.port = e.target.value.replace(/\D/g, "").slice(0, 5); e.target.value = cfg.port; save(); render(); };
   $("pass").oninput = (e) => { cfg.pass = e.target.value; save(); };
   $("showpass").onclick = () => { const p = $("pass"); p.type = p.type === "password" ? "text" : "password"; $("showpass").textContent = p.type === "password" ? "Ver" : "Ocultar"; };
-  $("two").onchange = (e) => { cfg.two = e.target.checked; save(); };
+  $("two").onchange = (e) => { cfg.two = e.target.checked; save(); render(); };
+  $("direct").onchange = (e) => { cfg.direct = e.target.checked; save(); };
   $("auto").onchange = async (e) => {
     const on = e.target.checked;
     try {

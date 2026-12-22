@@ -101,6 +101,13 @@ clicar enquanto o outro esta com o botao apertado, o clique fica guardado e acon
 outro solta, no ponto onde foi feito. Clicar exatamente ao mesmo tempo nao da: o Windows so tem um
 cursor para os programas (ate caneta e toque simulados movem esse mesmo cursor).
 
+**Clique simultaneo (experimental, ligado por padrao):** em botoes, caixas de texto, listas e
+janelas classicas do Windows, o clique esquerdo do vermelho vai direto para a janela, sem usar o
+cursor: os dois clicam ao mesmo tempo e o cursor do PC nem se mexe. O Windows nao avisa se um
+clique mandado assim funcionou, entao so vai direto o tipo de janela em que se sabe que funciona;
+navegador, jogos e apps modernos, arrastar e o botao direito usam o clique normal. O registro
+mostra quais tipos de janela usaram cada jeito. Desliga em Opcoes.
+
 Os dois desenhos copiam a seta do Windows de quem usa (esquema e tamanho escolhidos em Mouse >
 Ponteiros): o do cursor do PC fica igual a ela, e o vermelho tem o mesmo formato, com o miolo vermelho.
 

@@ -81,7 +81,7 @@ button:disabled { cursor: default; }
   display: grid;
   gap: 12px;
   grid-template-columns: 1fr 1.45fr 1.45fr 1fr;
-  grid-template-rows: 1fr 1fr .95fr;
+  grid-template-rows: 1fr .92fr 1.08fr;
   grid-template-areas:
     "status mon mon modes"
     "conn   mon mon keys"
@@ -112,7 +112,7 @@ button:disabled { cursor: default; }
 .modes li button .n { opacity: .7; }
 
 /* conexao */
-.conn { grid-area: conn; gap: 10px; }
+.conn { grid-area: conn; gap: 6px; }
 .conn h2 { margin-bottom: 2px; }
 .field { display: flex; flex-direction: column; gap: 5px; }
 .field small { color: var(--dim); font-size: 9.5px; text-transform: uppercase; }
@@ -147,7 +147,7 @@ input::placeholder { color: #55554f; }
 #log::-webkit-scrollbar-thumb { background: var(--line); }
 
 /* opcoes */
-.opts { grid-area: opts; gap: 14px; }
+.opts { grid-area: opts; gap: 9px; }
 .opts h2 { margin-bottom: 0; }
 .toggle { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
 .toggle input { display: none; }

@@ -92,6 +92,9 @@ struct State {
     local_acc: (i32, std::time::Instant), // movimento fisico local acumulado (retomar controle)
     incoming: Option<Incoming>, // arquivos chegando do outro PC
     steering: bool, // modo 2 cursores: tecla segurada = o mouse daqui mexe so o cursor do outro PC
+    direct_click: bool,             // clique do vermelho direto na janela (sem usar o cursor) onde se sabe que funciona
+    direct_down: Option<HWND>,      // janela que recebeu o botao esquerdo direto e ainda nao o soltou
+    direct_seen: Vec<String>,       // classes de janela ja anotadas no registro
     two_cursors: bool, // vai e volta: o mouse que chega do outro PC vira um 2o cursor (o daqui continua livre)
     ghost_on: bool,    // o 2o cursor do outro PC esta na tela agora
     ghost_drag: Option<(i32, i32)>, // 2o cursor com botao apertado: onde o cursor daqui esta (ele continua andando)
@@ -165,6 +168,13 @@ fn mons_text(list: &[[i32; 4]]) -> String {
 }
 
 /// Opcao "dois cursores" do vai e volta (ligada se nao estiver escrita no config.ini).
+/// Opcao "clique simultaneo" (ligada se nao estiver escrita no config.ini).
+fn load_direct_click() -> bool {
+    std::fs::read_to_string(config_file())
+        .map(|t| !t.lines().any(|l| l.trim() == "direct_click=0"))
+        .unwrap_or(true)
+}
+
 fn load_two_cursors() -> bool {
     std::fs::read_to_string(config_file())
         .map(|t| !t.lines().any(|l| l.trim() == "two_cursors=0"))
@@ -239,7 +249,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, ghost_btns: 0, main_ov: HWND::default(), hold_hook: None, cur_hot: (0, 0), main_queue: Vec::new(), red_queue: Vec::new(), origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, direct_click: true, direct_down: None, direct_seen: Vec::new(), two_cursors: true, ghost_on: false, ghost_drag: None, ghost_btns: 0, main_ov: HWND::default(), hold_hook: None, cur_hot: (0, 0), main_queue: Vec::new(), red_queue: Vec::new(), origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -356,7 +366,7 @@ pub fn engine_main() -> Result<()> {
         });
         // atalhos (configuraveis pela aba "Atalhos" da janela; lidos do config.ini)
         let hk = load_hotkeys();
-        st(|s| { s.hk = hk; s.two_cursors = load_two_cursors(); });
+        st(|s| { s.hk = hk; s.two_cursors = load_two_cursors(); s.direct_click = load_direct_click(); });
         reload_layout(true);
         let (k_ret, k_switch, k_quit, k_send) = (hk[0], hk[1], hk[2], hk[3]);
         if RegisterHotKey(Some(hwnd), 1, to_mod(k_quit.mods), k_quit.vk).is_err() {
@@ -871,6 +881,8 @@ fn reload_layout(first: bool) {
         return;
     }
     let Some((mons, layout, rev)) = load_layout() else { return };
+    let dc = load_direct_click();
+    st(|s| s.direct_click = dc);
     let changed = st(|s| {
         s.cfg_stamp = stamp;
         if !mons.is_empty() && s.remote_mons.is_empty() {
@@ -1524,6 +1536,9 @@ unsafe fn handle_msg(m: Msg) {
                     if st(|s| s.ghost_drag.is_some()) {
                         let g = st(|s| s.pos2);
                         let _ = SetCursorPos(g.0, g.1); // arrastando: o cursor real segue o vermelho
+                    } else if let Some(h) = st(|s| s.direct_down) {
+                        let g = st(|s| s.pos2);
+                        post_mouse(h, WM_MOUSEMOVE, 1usize /* MK_LBUTTON */, g);
                     }
                 } else {
                     let _ = SetCursorPos(target.0, target.1);
@@ -1856,6 +1871,35 @@ unsafe fn ghost_buttons(flags: u32, data: u16) {
 /// o clique do vermelho fica guardado e acontece assim que voce soltar, no ponto onde ele foi feito.
 unsafe fn ghost_click(flags: u32, data: u16) {
     unsafe {
+        let mut flags = flags;
+        // botao esquerdo direto na janela: os dois clicam ao mesmo tempo e o cursor daqui nem se mexe
+        if let Some(h) = st(|s| s.direct_down) {
+            if flags & RI_MOUSE_LEFT_BUTTON_UP != 0 {
+                let g = st(|s| { s.direct_down = None; s.pos2 });
+                post_mouse(h, WM_LBUTTONUP, 0, g);
+                flags &= !RI_MOUSE_LEFT_BUTTON_UP;
+            }
+            flags &= !RI_MOUSE_LEFT_BUTTON_DOWN;
+        } else if flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0
+            && st(|s| s.direct_click && s.ghost_drag.is_none() && s.red_queue.is_empty())
+        {
+            let g = st(|s| s.pos2);
+            if let Some(h) = direct_target(g) {
+                post_mouse(h, WM_MOUSEMOVE, 0, g);
+                if post_mouse(h, WM_LBUTTONDOWN, 1usize /* MK_LBUTTON */, g) {
+                    st(|s| s.direct_down = Some(h));
+                    flags &= !RI_MOUSE_LEFT_BUTTON_DOWN;
+                    if flags & RI_MOUSE_LEFT_BUTTON_UP != 0 {
+                        st(|s| s.direct_down = None);
+                        post_mouse(h, WM_LBUTTONUP, 0, g);
+                        flags &= !RI_MOUSE_LEFT_BUTTON_UP;
+                    }
+                }
+            }
+        }
+        if flags & BUTTON_MASK == 0 {
+            return;
+        }
         let busy = st(|s| !s.red_queue.is_empty())
             || (st(|s| s.ghost_drag.is_none()) && main_button_down() && flags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0);
         if busy {
@@ -1864,6 +1908,67 @@ unsafe fn ghost_click(flags: u32, data: u16) {
             return;
         }
         ghost_buttons(flags, data);
+    }
+}
+
+/// Janela embaixo do ponto, se ela for de um tipo em que o clique direto funciona com certeza.
+/// O Windows nao avisa se um clique mandado assim funcionou, entao so vai direto o que ja se sabe
+/// que funciona; o resto (navegador, jogos, apps modernos) usa o clique normal.
+unsafe fn direct_target(p: (i32, i32)) -> Option<HWND> {
+    unsafe {
+        let h = WindowFromPoint(POINT { x: p.0, y: p.1 });
+        if h.is_invalid() || !IsWindowEnabled(h).as_bool() {
+            return None;
+        }
+        let mut buf = [0u16; 128];
+        let n = GetClassNameW(h, &mut buf);
+        let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        const SAFE: [&str; 12] = [
+            "Button", "Edit", "ListBox", "ComboBox", "ComboLBox", "SysListView32", "SysTreeView32",
+            "SysTabControl32", "msctls_trackbar32", "msctls_updown32", "SysLink", "ToolbarWindow32",
+        ];
+        let low = class.to_ascii_lowercase();
+        let ok = SAFE.iter().any(|c| c.eq_ignore_ascii_case(&class))
+            || low.starts_with("richedit")
+            || ["windowsforms10.button.", "windowsforms10.edit.", "windowsforms10.listbox.", "windowsforms10.combobox."]
+                .iter()
+                .any(|c| low.starts_with(c));
+        let first = st(|s| {
+            if s.direct_seen.contains(&class) {
+                false
+            } else {
+                s.direct_seen.push(class.clone());
+                true
+            }
+        });
+        if first {
+            if ok {
+                println!("[2o cursor] clique simultaneo em janelas do tipo {class}");
+            } else {
+                println!("[2o cursor] janelas do tipo {class} usam o clique normal (um espera o outro)");
+            }
+        }
+        if !ok {
+            return None;
+        }
+        // se o programa ja esta com um botao apertado (o seu mouse segurando nele), dois botoes ao
+        // mesmo tempo no mesmo programa se atrapalham: ai o vermelho espera, como no clique normal
+        let tid = GetWindowThreadProcessId(h, None);
+        let mut gi = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndCapture.is_invalid() {
+            return None;
+        }
+        Some(h)
+    }
+}
+
+/// Manda um evento de mouse para a janela, com o ponto em coordenadas dela.
+unsafe fn post_mouse(h: HWND, msg: u32, wp: usize, p: (i32, i32)) -> bool {
+    unsafe {
+        let mut pt = POINT { x: p.0, y: p.1 };
+        let _ = ScreenToClient(h, &mut pt);
+        let lp = ((pt.y as u16 as u32) << 16 | pt.x as u16 as u32) as isize;
+        PostMessageW(Some(h), msg, WPARAM(wp), LPARAM(lp)).is_ok()
     }
 }
 
@@ -2007,6 +2112,10 @@ unsafe fn end_ghost(why: &str) {
             return;
         }
         st(|s| s.red_queue.clear());
+        if let Some(h) = st(|s| s.direct_down.take()) {
+            let g = st(|s| s.pos2);
+            post_mouse(h, WM_LBUTTONUP, 0, g);
+        }
         ghost_release_all();
         st(|s| s.ghost_on = false);
         let _ = ShowWindow(ov, SW_HIDE);
