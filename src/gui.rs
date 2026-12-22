@@ -11,7 +11,6 @@ use std::sync::Mutex;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::*;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -868,21 +867,5 @@ fn load_config(h: HWND) -> String {
 }
 
 fn set_autostart(on: bool) {
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"), Some(0), KEY_SET_VALUE, &mut key).is_err() {
-            return;
-        }
-        if on {
-            if let Ok(exe) = std::env::current_exe() {
-                let cmd = format!("\"{}\" --autostart", exe.display());
-                let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
-                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-                let _ = RegSetValueExW(key, w!("HorusControl"), None, REG_SZ, Some(bytes));
-            }
-        } else {
-            let _ = RegDeleteValueW(key, w!("HorusControl"));
-        }
-        let _ = RegCloseKey(key);
-    }
+    let _ = crate::ui::set_autostart(on);
 }

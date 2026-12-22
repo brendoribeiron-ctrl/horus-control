@@ -21,7 +21,9 @@ fn main() -> Result<()> {
         // sem argumentos (ou iniciado com o Windows): interface
         None | Some("--autostart") | Some("--no-elevate") => {
             // administrador: sem isso o Windows barra o controle de janelas elevadas
-            if !ui::is_elevated() && !std::env::args().any(|a| a == "--no-elevate") && ui::relaunch_elevated() {
+            // iniciado com o Windows nao pede administrador (nada de aviso do UAC a cada logon)
+            let no_elevate = std::env::args().any(|a| a == "--no-elevate" || a == "--autostart");
+            if !ui::is_elevated() && !no_elevate && ui::relaunch_elevated() {
                 return Ok(());
             }
             if ui::webview2_ok() {

@@ -86,6 +86,13 @@ cursor vermelho proprio, e o mouse de la continua mexendo o cursor de la. O cliq
 vermelho e feito como toque; direito, meio e roda funcionam no ponto dele. Enquanto o mouse esta no
 outro PC, o cursor do PC de origem some da tela e volta quando o mouse volta.
 
+## Iniciar com o Windows
+
+A opcao `Iniciar junto com o Windows` copia o programa para `%LOCALAPPDATA%\Programs\Horus-control` e o
+registra na inicializacao do usuario (chave Run), como os apps comuns. Iniciado assim, ele abre sem
+pedir administrador; para controlar janelas de administrador (Gerenciador de Tarefas), abra-o pelo
+atalho normal. Desmarcar a opcao remove a entrada e a copia.
+
 ## Atualizar
 
 Na janela, `Procurar atualizacao` consulta o release mais recente no GitHub; `Atualizar agora`

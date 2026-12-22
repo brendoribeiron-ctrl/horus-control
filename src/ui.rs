@@ -205,25 +205,74 @@ impl Cfg {
     }
 }
 
-/// Iniciar com o Windows: uma tarefa agendada com privilegio maximo (a chave Run do registro
-/// nao abre programas de administrador no logon). Remove tambem a chave Run da versao antiga.
-fn set_autostart(on: bool) {
+/// Onde o programa fica instalado para iniciar com o Windows (pasta do usuario, como os apps comuns).
+pub fn installed_exe() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::Path::new(&base).join("Programs").join("Horus-control").join("horus-control.exe"))
+}
+
+/// Iniciar com o Windows do jeito padrao: copia o exe para %LOCALAPPDATA%\Programs\Horus-control
+/// e grava a chave Run do usuario. Abre sem pedir administrador (o atalho normal continua pedindo).
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    remove_old_task();
+    let mut key = HKEY::default();
     unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"), Some(0), KEY_SET_VALUE, &mut key).is_ok() {
-            let _ = RegDeleteValueW(key, w!("HorusControl"));
-            let _ = RegCloseKey(key);
+        RegOpenKeyExW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"), Some(0), KEY_SET_VALUE, &mut key)
+            .ok()
+            .map_err(|e| format!("nao consegui abrir a lista de programas de inicializacao: {e}"))?;
+    }
+    let result = (|| {
+        if !on {
+            unsafe { let _ = RegDeleteValueW(key, w!("HorusControl")); }
+            // tira a copia instalada (se nao for ela que esta aberta agora)
+            if let (Some(dest), Ok(me)) = (installed_exe(), std::env::current_exe()) {
+                if me != dest && std::fs::remove_file(&dest).is_ok() {
+                    if let Some(d) = dest.parent() {
+                        let _ = std::fs::remove_dir(d);
+                    }
+                }
+            }
+            return Ok(());
         }
+        let dest = installed_exe().ok_or("pasta do usuario desconhecida")?;
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        if me != dest {
+            if let Some(d) = dest.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("nao consegui criar {}: {e}", d.display()))?;
+            }
+            if let Err(e) = std::fs::copy(&me, &dest) {
+                // a copia instalada pode estar aberta; se ja existe, serve
+                if !dest.exists() {
+                    return Err(format!("nao consegui copiar o programa para {}: {e}", dest.display()));
+                }
+            }
+        }
+        let cmd = format!("\"{}\" --autostart", dest.display());
+        let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+        unsafe { RegSetValueExW(key, w!("HorusControl"), None, REG_SZ, Some(bytes)) }
+            .ok()
+            .map_err(|e| format!("nao consegui gravar a inicializacao: {e}"))
+    })();
+    unsafe { let _ = RegCloseKey(key); }
+    result
+}
+
+/// As versoes ate a 0.5.4 usavam uma tarefa agendada de administrador; se ela existir, sai.
+fn remove_old_task() {
+    let mut k = HKEY::default();
+    let exists = unsafe {
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree\\HorusControl"), Some(0), KEY_READ, &mut k).is_ok()
+    };
+    if exists {
+        unsafe { let _ = RegCloseKey(k); }
+        let _ = Command::new("schtasks")
+            .args(["/Delete", "/TN", "HorusControl", "/F"])
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
-    let mut c = Command::new("schtasks");
-    if on {
-        let Ok(exe) = std::env::current_exe() else { return };
-        c.args(["/Create", "/TN", "HorusControl", "/SC", "ONLOGON", "/RL", "HIGHEST", "/F", "/TR"])
-            .arg(format!("\"{}\" --autostart", exe.display()));
-    } else {
-        c.args(["/Delete", "/TN", "HorusControl", "/F"]);
-    }
-    let _ = c.creation_flags(0x0800_0000).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 /// O processo esta rodando como administrador? Sem isso o Windows barra o envio de mouse e
@@ -660,8 +709,20 @@ fn app() -> Element {
                             checked: auto(),
                             onchange: move |e| {
                                 let on = e.checked();
-                                auto.set(on);
-                                set_autostart(on);
+                                match set_autostart(on) {
+                                    Ok(()) => {
+                                        auto.set(on);
+                                        if on {
+                                            if let Some(p) = installed_exe() {
+                                                log.write().push(format!("[ui] inicia com o Windows a partir de {}", p.display()));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        auto.set(!on);
+                                        st.set(status("err", "Iniciar com o Windows falhou", &e));
+                                    }
+                                }
                             },
                         }
                         span { "Iniciar junto com o Windows" }
