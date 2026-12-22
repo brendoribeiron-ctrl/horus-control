@@ -99,6 +99,9 @@ vermelho. Nesse tempo o cursor do PC aparece como um desenho branco que continua
 mouse dele, e volta a ser o cursor real quando o vermelho solta. So os cliques do mouse do PC
 esperam o vermelho soltar; nao da para os dois clicarem exatamente ao mesmo tempo.
 
+Os dois desenhos copiam a seta do Windows de quem usa (esquema e tamanho escolhidos em Mouse >
+Ponteiros): o do cursor do PC fica igual a ela, e o vermelho tem o mesmo formato, com o miolo vermelho.
+
 ## Iniciar com o Windows
 
 A opcao `Iniciar junto com o Windows` copia o programa para `%LOCALAPPDATA%\Programs\Horus-control` e o

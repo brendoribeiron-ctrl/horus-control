@@ -95,6 +95,7 @@ struct State {
     ghost_btns: u32,                // botoes do 2o cursor apertados agora (1 esq, 2 dir, 4 meio)
     main_ov: HWND,                  // desenho do cursor daqui enquanto o real esta emprestado ao vermelho
     hold_hook: Option<HHOOK>,
+    cur_hot: (i32, i32), // ponta da seta dentro do desenho (copiada do cursor do Windows)
 }
 
 /// Atalho: mods = 1 shift, 2 ctrl, 4 alt (mesmo formato do controle de atalho do Windows).
@@ -233,7 +234,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, ghost_btns: 0, main_ov: HWND::default(), hold_hook: None, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, ghost_btns: 0, main_ov: HWND::default(), hold_hook: None, cur_hot: (0, 0), origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -329,14 +330,17 @@ pub fn engine_main() -> Result<()> {
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             ocls, w!(""), WS_POPUP, 400, 400, CURSOR_SIZE, CURSOR_SIZE, None, None, Some(hinst.into()), None,
         )?;
-        SetLayeredWindowAttributes(overlay, COLORREF(0), 0, LWA_COLORKEY)?;
         let _ = ShowWindow(overlay, SW_HIDE);
         let main_ov = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             ocls, w!(""), WS_POPUP, 400, 400, CURSOR_SIZE, CURSOR_SIZE, None, None, Some(hinst.into()), None,
         )?;
-        SetLayeredWindowAttributes(main_ov, COLORREF(0), 0, LWA_COLORKEY)?;
         let _ = ShowWindow(main_ov, SW_HIDE);
+        if !paint_cursors(overlay, main_ov) {
+            // nao deu para copiar a seta do Windows: usa o triangulo desenhado a mao
+            SetLayeredWindowAttributes(overlay, COLORREF(0), 0, LWA_COLORKEY)?;
+            SetLayeredWindowAttributes(main_ov, COLORREF(0), 0, LWA_COLORKEY)?;
+        }
 
         let touch_ok = InitializeTouchInjection(1, TOUCH_FEEDBACK_NONE).is_ok();
         let sw = GetSystemMetrics(SM_CXSCREEN);
@@ -1404,6 +1408,7 @@ unsafe fn handle_msg(m: Msg) {
                 if st(|s| s.two_cursors) {
                     // o mouse do outro PC vira um 2o cursor; o cursor daqui fica onde esta
                     ghost_release_all();
+                    refresh_cursors();
                     st(|s| { s.pos2 = (x, y); s.ghost_on = true; });
                     println!("[2o cursor] o mouse do outro PC chegou aqui (cursor vermelho)");
                     move_overlay();
@@ -1446,6 +1451,7 @@ unsafe fn handle_msg(m: Msg) {
                 let (x, y) = clamp_own((x, y), (x, y));
                 if st(|s| s.two_cursors) {
                     ghost_release_all();
+                    refresh_cursors();
                     st(|s| { s.pos2 = (x, y); s.ghost_on = true; });
                     println!("[2o cursor] o mouse do outro PC chegou aqui (cursor vermelho)");
                     move_overlay();
@@ -1893,7 +1899,8 @@ unsafe fn move_main_overlay() {
     unsafe {
         let (mo, home) = st(|s| (s.main_ov, s.ghost_drag));
         if let Some((x, y)) = home {
-            let _ = SetWindowPos(mo, Some(HWND_TOPMOST), x, y, CURSOR_SIZE, CURSOR_SIZE, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let hot = st(|s| s.cur_hot);
+            let _ = SetWindowPos(mo, Some(HWND_TOPMOST), x - hot.0, y - hot.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
 }
@@ -1936,10 +1943,135 @@ unsafe fn end_ghost(why: &str) {
     }
 }
 
+/// Copia a seta do Windows (o esquema e o tamanho escolhidos pelo usuario) para os dois desenhos:
+/// o do cursor daqui fica igual a ela, e o do 2o cursor fica com o mesmo formato, so que vermelho.
+unsafe fn paint_cursors(red: HWND, main: HWND) -> bool {
+    unsafe {
+        let Some((w, h, hot, px)) = capture_arrow() else { return false };
+        // o vermelho tem o mesmo formato; a cor vai no miolo da seta: num esquema claro (seta
+        // branca) o claro vira vermelho, num escuro (seta preta, como o Modest Dark) o escuro vira
+        let opaque: Vec<&[u8]> = px.chunks(4).filter(|p| p[3] > 200).collect();
+        let avg = opaque.iter().map(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) / 3).sum::<u32>() / opaque.len().max(1) as u32;
+        let dark = avg < 110;
+        let tint = [60.0f32, 50.0, 235.0]; // BGR
+        let tinted: Vec<u8> = px
+            .chunks(4)
+            .flat_map(|p| {
+                let a = p[3] as f32;
+                if a == 0.0 {
+                    return [0, 0, 0, 0];
+                }
+                let c = [p[0] as f32 * 255.0 / a, p[1] as f32 * 255.0 / a, p[2] as f32 * 255.0 / a];
+                let t = (c[0] + c[1] + c[2]) / (3.0 * 255.0);
+                let k = if dark { 1.0 - t } else { t }; // quanto deste pixel e miolo
+                let mix = |i: usize| ((tint[i] * (if dark { 1.0 } else { t }) * k + c[i] * (1.0 - k)) * a / 255.0).min(255.0) as u8;
+                [mix(0), mix(1), mix(2), p[3]]
+            })
+            .collect();
+        let ok = put_layered(red, w, h, &tinted) && put_layered(main, w, h, &px);
+        if ok {
+            st(|s| s.cur_hot = hot);
+        }
+        ok
+    }
+}
+
+unsafe fn refresh_cursors() {
+    unsafe {
+        if CURSOR_HIDDEN.load(Ordering::SeqCst) {
+            return; // as setas do sistema estao trocadas pela transparente agora
+        }
+        let (red, main) = st(|s| (s.overlay, s.main_ov));
+        let _ = paint_cursors(red, main);
+    }
+}
+
+/// Seta normal do Windows como pixels BGRA pre-multiplicados: desenha em fundo preto e em
+/// fundo branco e tira a transparencia da diferenca (funciona com qualquer tipo de cursor).
+unsafe fn capture_arrow() -> Option<(i32, i32, (i32, i32), Vec<u8>)> {
+    unsafe {
+        let cur = LoadCursorW(None, IDC_ARROW).ok()?;
+        let icon = HICON(cur.0);
+        let mut ii = ICONINFO::default();
+        GetIconInfo(icon, &mut ii).ok()?;
+        let color = !ii.hbmColor.is_invalid();
+        let mut bm = BITMAP::default();
+        let src = if color { ii.hbmColor } else { ii.hbmMask };
+        GetObjectW(src.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _));
+        if !ii.hbmColor.is_invalid() { let _ = DeleteObject(ii.hbmColor.into()); }
+        if !ii.hbmMask.is_invalid() { let _ = DeleteObject(ii.hbmMask.into()); }
+        let (w, h) = (bm.bmWidth, if color { bm.bmHeight } else { bm.bmHeight / 2 });
+        if w <= 0 || h <= 0 || w > 256 || h > 256 {
+            return None;
+        }
+        let render = |bg: u8| -> Option<Vec<u8>> {
+            let (dc, bmp, bits) = new_dib(w, h)?;
+            std::ptr::write_bytes(bits, bg, (w * h * 4) as usize);
+            let ok = DrawIconEx(dc, 0, 0, icon, w, h, 0, None, DI_NORMAL).is_ok();
+            let _ = GdiFlush();
+            let out = std::slice::from_raw_parts(bits, (w * h * 4) as usize).to_vec();
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bmp.into());
+            ok.then_some(out)
+        };
+        let black = render(0)?;
+        let white = render(255)?;
+        let mut px = vec![0u8; black.len()];
+        for i in (0..px.len()).step_by(4) {
+            let diff = (0..3).map(|c| white[i + c] as i32 - black[i + c] as i32).sum::<i32>() / 3;
+            let a = (255 - diff).clamp(0, 255) as u8;
+            px[i] = black[i].min(a);
+            px[i + 1] = black[i + 1].min(a);
+            px[i + 2] = black[i + 2].min(a);
+            px[i + 3] = a;
+        }
+        if px.chunks(4).all(|p| p[3] == 0) {
+            return None; // seta vazia (por exemplo, trocada pela transparente)
+        }
+        Some((w, h, (ii.xHotspot as i32, ii.yHotspot as i32), px))
+    }
+}
+
+/// DIB de 32 bits de cima para baixo, ja selecionado num DC proprio.
+unsafe fn new_dib(w: i32, h: i32) -> Option<(HDC, HBITMAP, *mut u8)> {
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let Ok(bmp) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
+        SelectObject(dc, bmp.into());
+        Some((dc, bmp, bits as *mut u8))
+    }
+}
+
+/// Poe os pixels (BGRA pre-multiplicados) na janela transparente, com transparencia suave.
+unsafe fn put_layered(hwnd: HWND, w: i32, h: i32, px: &[u8]) -> bool {
+    unsafe {
+        let Some((dc, bmp, bits)) = new_dib(w, h) else { return false };
+        std::ptr::copy_nonoverlapping(px.as_ptr(), bits, px.len());
+        let size = SIZE { cx: w, cy: h };
+        let zero = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let ok = UpdateLayeredWindow(hwnd, None, None, Some(&size), Some(dc), Some(&zero), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok();
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(bmp.into());
+        ok
+    }
+}
+
 unsafe fn move_overlay() {
     unsafe {
         let (ov, p) = st(|s| (s.overlay, s.pos2));
-        let _ = SetWindowPos(ov, Some(HWND_TOPMOST), p.0, p.1, CURSOR_SIZE, CURSOR_SIZE, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let hot = st(|s| s.cur_hot);
+        let _ = SetWindowPos(ov, Some(HWND_TOPMOST), p.0 - hot.0, p.1 - hot.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "horus-control"
-version = "0.6.3"
+version = "0.6.4"
 description = "Teclado, mouse e area de transferencia compartilhados entre PCs na rede local"
 license = "MIT"
 repository = "https://github.com/brendoribeiron-ctrl/horus-control"
