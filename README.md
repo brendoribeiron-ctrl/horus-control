@@ -96,8 +96,10 @@ cursor vermelho, e o mouse daquele PC continua livre. O Windows so tem um cursor
 programas, entao enquanto um botao do vermelho estiver apertado (esquerdo, direito ou do meio) o
 cursor real fica com ele: clicar, segurar, arrastar e o menu do botao direito funcionam no ponto do
 vermelho. Nesse tempo o cursor do PC aparece como um desenho branco que continua andando com o
-mouse dele, e volta a ser o cursor real quando o vermelho solta. So os cliques do mouse do PC
-esperam o vermelho soltar; nao da para os dois clicarem exatamente ao mesmo tempo.
+mouse dele, e volta a ser o cursor real quando o vermelho solta. Nenhum clique se perde: se um
+clicar enquanto o outro esta com o botao apertado, o clique fica guardado e acontece logo que o
+outro solta, no ponto onde foi feito. Clicar exatamente ao mesmo tempo nao da: o Windows so tem um
+cursor para os programas (ate caneta e toque simulados movem esse mesmo cursor).
 
 Os dois desenhos copiam a seta do Windows de quem usa (esquema e tamanho escolhidos em Mouse >
 Ponteiros): o do cursor do PC fica igual a ela, e o vermelho tem o mesmo formato, com o miolo vermelho.

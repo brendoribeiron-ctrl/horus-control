@@ -36,6 +36,9 @@ const BUTTON_MASK: u32 = 0x0FFF; // botoes + roda no formato Raw Input
 const HORUS_INJECTED: usize = 0x484F_5255;
 /// Eventos de teste (mouse_event com esta marca) contam como mouse fisico nos ganchos.
 const TEST_PHYSICAL: usize = 0x5445_5354;
+/// Eventos de teste com esta marca contam como o mouse fisico do PC que recebe o vermelho
+/// (no teste os dois motores rodam no mesmo PC).
+const TEST_LOCAL: usize = 0x5445_5355;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode { Local, Send, Recv, Link, Dual }
@@ -96,6 +99,8 @@ struct State {
     main_ov: HWND,                  // desenho do cursor daqui enquanto o real esta emprestado ao vermelho
     hold_hook: Option<HHOOK>,
     cur_hot: (i32, i32), // ponta da seta dentro do desenho (copiada do cursor do Windows)
+    main_queue: Vec<(u32, (i32, i32), u32)>, // cliques do seu mouse enquanto o vermelho segura: (mensagem, onde, dado)
+    red_queue: Vec<(u32, u16, (i32, i32))>,  // cliques do vermelho enquanto o seu mouse segura: (botoes, dado, onde)
 }
 
 /// Atalho: mods = 1 shift, 2 ctrl, 4 alt (mesmo formato do controle de atalho do Windows).
@@ -234,7 +239,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, ghost_btns: 0, main_ov: HWND::default(), hold_hook: None, cur_hot: (0, 0), origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, ghost_btns: 0, main_ov: HWND::default(), hold_hook: None, cur_hot: (0, 0), main_queue: Vec::new(), red_queue: Vec::new(), origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -525,6 +530,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                 match w.0 {
                     1 => clipboard_tick(h),
                     2 => flush_move(),
+                    4 => red_queue_tick(h),
                     _ => {
                         tick();
                         if st(|s| s.mode == Mode::Link) {
@@ -940,7 +946,7 @@ unsafe fn on_raw_input(hri: HRAWINPUT) {
         }
         let dev = raw.header.hDevice.0 as isize;
         let mouse = raw.data.mouse;
-        if mouse.ulExtraInformation == HORUS_INJECTED as u32 {
+        if mouse.ulExtraInformation == HORUS_INJECTED as u32 || mouse.ulExtraInformation == TEST_LOCAL as u32 {
             return; // clique que o proprio Horus injetou: nao reenviar (evita eco)
         }
         let flags = mouse.Anonymous.Anonymous.usButtonFlags as u32;
@@ -1525,7 +1531,7 @@ unsafe fn handle_msg(m: Msg) {
             }
             Msg::Button(f, d) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {
                 if st(|s| s.ghost_on) {
-                    ghost_buttons(f as u32, d); // clique no ponto do 2o cursor
+                    ghost_click(f as u32, d); // clique no ponto do 2o cursor
                 } else {
                     send_buttons(f as u32, d);
                 }
@@ -1846,6 +1852,47 @@ unsafe fn ghost_buttons(flags: u32, data: u16) {
     }
 }
 
+/// Clique do vermelho. Se o seu mouse estiver com um botao apertado (arrastando, por exemplo),
+/// o clique do vermelho fica guardado e acontece assim que voce soltar, no ponto onde ele foi feito.
+unsafe fn ghost_click(flags: u32, data: u16) {
+    unsafe {
+        let busy = st(|s| !s.red_queue.is_empty())
+            || (st(|s| s.ghost_drag.is_none()) && main_button_down() && flags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0);
+        if busy {
+            let h = st(|s| { s.red_queue.push((flags, data, s.pos2)); s.hwnd });
+            SetTimer(Some(h), 4, 10, None);
+            return;
+        }
+        ghost_buttons(flags, data);
+    }
+}
+
+fn main_button_down() -> bool {
+    unsafe { [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|v| GetAsyncKeyState(v.0 as i32) as u16 & 0x8000 != 0) }
+}
+
+unsafe fn red_queue_tick(h: HWND) {
+    unsafe {
+        if main_button_down() && st(|s| s.ghost_on) {
+            return; // o seu mouse ainda esta segurando
+        }
+        let _ = KillTimer(Some(h), 4);
+        let queue = st(|s| std::mem::take(&mut s.red_queue));
+        if !st(|s| s.ghost_on) {
+            return;
+        }
+        let now = st(|s| s.pos2);
+        for (f, d, pos) in queue {
+            st(|s| s.pos2 = pos);
+            ghost_buttons(f, d);
+        }
+        st(|s| s.pos2 = now);
+        if st(|s| s.ghost_drag.is_some()) {
+            let _ = SetCursorPos(now.0, now.1);
+        }
+    }
+}
+
 /// Empresta o cursor real ao vermelho (se ainda nao emprestado).
 unsafe fn begin_hold() {
     unsafe {
@@ -1871,6 +1918,23 @@ unsafe fn end_hold() {
             let _ = UnhookWindowsHookEx(h);
         }
         if let Some((x, y)) = home {
+            for (m, (qx, qy), d) in st(|s| std::mem::take(&mut s.main_queue)) {
+                let f = match m {
+                    0x201 => MOUSEEVENTF_LEFTDOWN, 0x202 => MOUSEEVENTF_LEFTUP,
+                    0x204 => MOUSEEVENTF_RIGHTDOWN, 0x205 => MOUSEEVENTF_RIGHTUP,
+                    0x207 => MOUSEEVENTF_MIDDLEDOWN, 0x208 => MOUSEEVENTF_MIDDLEUP,
+                    0x20A => MOUSEEVENTF_WHEEL, 0x20E => MOUSEEVENTF_HWHEEL,
+                    0x20B => MOUSEEVENTF_XDOWN, 0x20C => MOUSEEVENTF_XUP,
+                    _ => continue,
+                };
+                let data = if matches!(m, 0x20A | 0x20E) { d as u16 as i16 as i32 as u32 } else { d };
+                let _ = SetCursorPos(qx, qy);
+                let input = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data, dwFlags: f, time: 0, dwExtraInfo: HORUS_INJECTED } },
+                };
+                SendInput(&[input], size_of::<INPUT>() as i32);
+            }
             let _ = SetCursorPos(x, y);
             let _ = ShowWindow(mo, SW_HIDE);
             if st(|s| s.ctl) != Ctl::Remote {
@@ -1911,7 +1975,7 @@ unsafe extern "system" fn hold_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT 
     unsafe {
         if code >= 0 {
             let info = &*(l.0 as *const MSLLHOOKSTRUCT);
-            if info.flags & 1 == 0 {
+            if info.flags & 1 == 0 || info.dwExtraInfo == TEST_LOCAL {
                 if w.0 as u32 == WM_MOUSEMOVE {
                     let mut cur = POINT::default();
                     let _ = GetCursorPos(&mut cur);
@@ -1920,6 +1984,12 @@ unsafe extern "system" fn hold_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT 
                         let c = clamp_own(h, (h.0 + dx, h.1 + dy));
                         st(|s| s.ghost_drag = Some(c));
                         move_main_overlay();
+                    }
+                } else if let Some(h) = st(|s| s.ghost_drag) {
+                    // clique do seu mouse: fica guardado e acontece quando o vermelho soltar
+                    let m = w.0 as u32;
+                    if matches!(m, 0x201..=0x20E) {
+                        st(|s| s.main_queue.push((m, h, info.mouseData >> 16)));
                     }
                 }
                 return LRESULT(1);
@@ -1936,6 +2006,7 @@ unsafe fn end_ghost(why: &str) {
         if !on {
             return;
         }
+        st(|s| s.red_queue.clear());
         ghost_release_all();
         st(|s| s.ghost_on = false);
         let _ = ShowWindow(ov, SW_HIDE);
