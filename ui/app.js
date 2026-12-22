@@ -20,6 +20,8 @@ let st = { kind: "idle", title: "Parado", detail: "Escolha o modo e clique em In
 
 // ---------- estado e configuracao
 function save() { invoke("save_cfg", { cfg }); }
+// o usuario mexeu na arrumacao: o motor so aceita arrumacao nova quando este contador sobe
+function saveLayout() { cfg.rev = (cfg.rev || 0) + 1; save(); }
 
 function setStatus(kind, title, detail) {
   st = { kind, title, detail };
@@ -173,7 +175,7 @@ function startDrag(e) {
     svg.removeEventListener("pointerup", up);
     cfg.layout = snap(cur);
     cfg.side = sideOf(cfg.layout);
-    save();
+    saveLayout();
     view = null;
     render();
   };
@@ -296,10 +298,8 @@ function onLine(line) {
   if (line.startsWith("@remote_mons ")) {
     const list = line.slice(13).split(";").map((m) => m.split(",").map(Number)).filter((m) => m.length === 4 && m[2] > 0 && m[3] > 0);
     if (list.length) {
-      const changed = JSON.stringify(list) !== JSON.stringify(cfg.remote);
       cfg.remote = list;
       fromNet = true;
-      if (changed && cfg.layout) cfg.layout = snap(cfg.layout);
       save();
       view = null;
       render();
@@ -387,16 +387,16 @@ function bind() {
     list.push([g.r, g.t, 1920, 1080]);
     cfg.remote = list;
     if (cfg.layout) cfg.layout = snap(cfg.layout);
-    save(); view = null; render();
+    saveLayout(); view = null; render();
   };
   $("mon-del").onclick = () => {
     const list = remoteList().slice(0, -1);
     if (!list.length) return;
     cfg.remote = list;
     if (cfg.layout) cfg.layout = snap(cfg.layout);
-    save(); view = null; render();
+    saveLayout(); view = null; render();
   };
-  $("mon-auto").onclick = () => { cfg.layout = null; cfg.side = 1; cfg.layout = autoLayout(1); save(); view = null; render(); };
+  $("mon-auto").onclick = () => { cfg.layout = null; cfg.side = 1; cfg.layout = autoLayout(1); saveLayout(); view = null; render(); };
   $("hk-reset").onclick = () => { cfg.hk = defaults.map((h) => ({ ...h })); hint(""); save(); render(); };
   $("go").onclick = () => (running ? end() : begin());
   $("log-clear").onclick = () => ($("log").innerHTML = "");

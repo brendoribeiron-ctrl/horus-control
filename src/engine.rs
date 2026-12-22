@@ -77,6 +77,7 @@ struct State {
     remote_mons: Vec<[i32; 4]>,   // monitores do outro PC (coordenadas dele): x, y, largura, altura
     layout: Option<(i32, i32)>,   // onde fica a origem da tela do outro PC, nas coordenadas daqui
     cfg_stamp: Option<std::time::SystemTime>,
+    layout_rev: u32, // muda so quando o usuario arruma os monitores na janela
     origin: (i32, i32), // centro do monitor de onde o cursor saiu (destino do atalho de voltar)
     // movimento do mouse acumulado para mandar em lotes (menos pacotes)
     pend: (i32, i32),
@@ -114,14 +115,18 @@ fn config_file() -> std::path::PathBuf {
 }
 
 /// Arrumacao dos monitores gravada pela janela: monitores do outro PC e onde ele fica.
-fn load_layout() -> Option<(Vec<[i32; 4]>, Option<(i32, i32)>)> {
+fn load_layout() -> Option<(Vec<[i32; 4]>, Option<(i32, i32)>, u32)> {
     let txt = std::fs::read_to_string(config_file()).ok()?;
     if !txt.contains("hk_hold=") {
         return None; // arquivo sendo gravado agora: tenta de novo depois
     }
     let mut mons = Vec::new();
     let mut layout = None;
+    let mut rev = 0;
     for line in txt.lines() {
+        if let Some(v) = line.strip_prefix("layout_rev=") {
+            rev = v.trim().parse().unwrap_or(0);
+        }
         if let Some(v) = line.strip_prefix("remote_mons=") {
             mons = parse_mons(v);
         } else if let Some(v) = line.strip_prefix("layout=") {
@@ -131,7 +136,7 @@ fn load_layout() -> Option<(Vec<[i32; 4]>, Option<(i32, i32)>)> {
             }
         }
     }
-    Some((mons, layout))
+    Some((mons, layout, rev))
 }
 
 fn parse_mons(v: &str) -> Vec<[i32; 4]> {
@@ -223,7 +228,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -763,30 +768,51 @@ fn check_armed(p: POINT) -> bool {
     })
 }
 
-/// Le de novo a arrumacao se a janela gravou o arquivo; se mudou, avisa o outro PC.
+/// Le de novo a arrumacao se a janela gravou o arquivo. So vale se o usuario mexeu nos
+/// monitores (o contador layout_rev mudou): a janela tambem grava o arquivo por outros
+/// motivos, as vezes com uma arrumacao antiga, e isso nao pode desfazer a combinada.
 fn reload_layout(first: bool) {
     let stamp = std::fs::metadata(config_file()).and_then(|m| m.modified()).ok();
     if !first && stamp == st(|s| s.cfg_stamp) {
         return;
     }
-    let Some((mons, layout)) = load_layout() else { return };
+    let Some((mons, layout, rev)) = load_layout() else { return };
     let changed = st(|s| {
         s.cfg_stamp = stamp;
         if !mons.is_empty() && s.remote_mons.is_empty() {
             s.remote_mons = mons;
         }
+        if !first && rev == s.layout_rev {
+            return false;
+        }
+        s.layout_rev = rev;
         let changed = layout.is_some() && layout != s.layout;
         if layout.is_some() {
             s.layout = layout;
         }
         changed
     });
-    if changed && !first && st(|s| s.connected && s.mode == Mode::Link) {
-        if let Some((x, y)) = layout {
-            net::send(&Msg::Layout(x, y));
-            println!("[monitores] arrumacao enviada ao outro PC");
+    if changed {
+        describe_layout();
+        if !first && st(|s| s.connected && s.mode == Mode::Link) {
+            if let Some((x, y)) = st(|s| s.layout) {
+                net::send(&Msg::Layout(x, y));
+                println!("[monitores] arrumacao enviada ao outro PC");
+            }
         }
     }
+}
+
+/// Diz no registro onde o outro PC ficou (para conferir se e o que aparece na janela).
+fn describe_layout() {
+    let own = own_monitors();
+    let remote = remote_rects();
+    let a = bbox(&own);
+    let b = bbox(&remote.iter().map(|r| [r.l, r.t, r.r - r.l, r.b - r.t]).collect::<Vec<_>>());
+    let dx = (b.l + b.r) - (a.l + a.r);
+    let dy = (b.t + b.b) - (a.t + a.b);
+    let lado = if dx.abs() >= dy.abs() { if dx > 0 { "a direita" } else { "a esquerda" } } else if dy > 0 { "embaixo" } else { "em cima" };
+    println!("[monitores] o outro PC fica {lado} deste (bloco em {},{} ate {},{})", b.l, b.t, b.r, b.b);
 }
 
 // ---------------------------------------------------------------- Raw Input
@@ -976,6 +1002,10 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
 
 // ---------------------------------------------------------------- troca de controle
 
+fn dir_name(dx: i32, dy: i32) -> &'static str {
+    if dx.abs() >= dy.abs() { if dx > 0 { "para a direita" } else { "para a esquerda" } } else if dy > 0 { "para baixo" } else { "para cima" }
+}
+
 /// So calcula a rota se o movimento sai dos monitores daqui.
 fn route_if_outside(p: POINT, dx: i32, dy: i32) -> Route {
     let q = (p.x + dx, p.y + dy);
@@ -989,7 +1019,10 @@ fn route_if_outside(p: POINT, dx: i32, dy: i32) -> Route {
 unsafe fn cross_from_here(p: POINT, dx: i32, dy: i32) {
     unsafe {
         match route_if_outside(p, dx, dy) {
-            Route::There(x, y) => enter_remote_at(x, y),
+            Route::There(x, y) => {
+                println!("[monitores] saiu daqui em {},{} indo {}: entra no outro PC em {x},{y}", p.x, p.y, dir_name(dx, dy));
+                enter_remote_at(x, y)
+            }
             Route::Here(x, y) => {
                 let _ = SetCursorPos(x, y);
                 st(|s| { s.armed = false; s.arm_from = None; });
@@ -1303,12 +1336,14 @@ unsafe fn handle_msg(m: Msg) {
                     st(|s| s.layout = Some((ox, oy)));
                     net::send(&Msg::Layout(ox, oy));
                     println!("@layout {ox},{oy}");
+                    describe_layout();
                 }
             }
             Msg::Layout(x, y) if mode == Mode::Link => {
                 // o outro PC diz onde ESTE PC fica nas coordenadas dele; aqui e o inverso
                 st(|s| s.layout = Some((-x, -y)));
                 println!("@layout {},{}", -x, -y);
+                describe_layout();
             }
             Msg::EnterAt(x, y) if mode == Mode::Link => {
                 if st(|s| s.ctl) == Ctl::Remote {
@@ -1374,6 +1409,7 @@ unsafe fn handle_msg(m: Msg) {
                 // fora dos monitores daqui: volta para o PC de origem, da a volta ou para na borda
                 let target = match route_if_outside(p, dx, dy) {
                     Route::There(x, y) => {
+                        println!("[monitores] o mouse do outro PC saiu daqui em {},{} indo {}: volta para la em {x},{y}", p.x, p.y, dir_name(dx, dy));
                         end_ghost("voltou para o outro PC");
                         release_all_keys();
                         st(|s| { s.ctl = Ctl::Local; s.armed = false; s.arm_from = None; });
