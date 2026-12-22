@@ -26,7 +26,9 @@ function saveLayout() { cfg.rev = (cfg.rev || 0) + 1; save(); }
 
 function setStatus(kind, title, detail) {
   st = { kind, title, detail };
-  $("c-status").className = "card status " + kind;
+  const hp = $("c-status").classList.contains("has-peers");
+  $("c-status").className = "card status " + kind + (hp ? " has-peers" : "");
+  if (typeof refreshPeers === "function" && cfg) refreshPeers();
   $("s-title").textContent = title;
   $("s-detail").textContent = detail;
   $("t-state").textContent = title.toUpperCase();
@@ -376,6 +378,67 @@ async function refreshIp() {
   } catch (e) {}
 }
 
+// ---------- PCs achados na rede
+let peerList = [];
+async function refreshPeers() {
+  let r;
+  try { r = await invoke("peers"); } catch (e) { return; }
+  peerList = r.list;
+  const box = $("peers");
+  // conectado: a lista some (nao precisa mais) e o status volta a ter o espaco todo
+  const show = cfg.mode !== 3 && st.kind !== "ok" && st.kind !== "ctl";
+  const key = JSON.stringify([r, cfg.mode, cfg.ip, cfg.port, running, show]);
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.innerHTML = "";
+  $("c-status").classList.toggle("has-peers", show && peerList.length > 0);
+  if (!show) return;
+  if (!r.listening) {
+    box.innerHTML = '<span class="hint">Busca de PCs indisponivel (porta 47777 ocupada).</span>';
+    return;
+  }
+  if (!peerList.length) {
+    box.innerHTML = '<span class="hint">Procurando PCs na rede... abra o Horus no outro PC.</span>';
+    return;
+  }
+  for (const p of peerList.slice(0, 2)) {
+    const row = document.createElement("div");
+    row.className = "peer";
+    const info = document.createElement("div");
+    info.className = "pi";
+    const name = document.createElement("b");
+    name.textContent = p.name;
+    const sub = document.createElement("small");
+    const st = document.createElement("i");
+    st.className = p.state;
+    st.textContent = p.state;
+    sub.append(p.ip + (p.port !== "7777" ? ":" + p.port : "") + " · ", st);
+    info.append(name, sub);
+    const b = document.createElement("button");
+    const cur = cfg.ip.trim() === p.ip && running;
+    b.className = cur ? "cur" : "";
+    b.textContent = cur ? "Em uso" : "Conectar";
+    b.disabled = cur;
+    b.title = "Usar o IP " + p.ip + " e iniciar";
+    b.onclick = () => connectTo(p);
+    row.append(info, b);
+    box.appendChild(row);
+  }
+}
+
+async function connectTo(p) {
+  if (cfg.mode === 1 || cfg.mode === 3) cfg.mode = 0; // modos que conectam: vai e volta, enviar, 2 cursores
+  cfg.ip = p.ip;
+  cfg.port = p.port;
+  $("ip").value = cfg.ip;
+  $("port").value = cfg.port;
+  save();
+  log("[ui] conectando em " + p.name + " (" + p.ip + ")", "me");
+  if (running) await end();
+  await begin();
+  refreshPeers();
+}
+
 // ---------- ligacoes
 function bind() {
   $("ip").oninput = (e) => { cfg.ip = e.target.value; save(); };
@@ -451,6 +514,8 @@ setInterval(async () => {
   own = await invoke("monitors");
   $("t-admin").textContent = init.elevated ? "Sim" : "Nao";
   refreshIp();
+  refreshPeers();
+  setInterval(refreshPeers, 2000);
   setInterval(refreshIp, 15000); // trocou de rede (Wi-Fi, cabo): atualiza
   $("t-sub").textContent = "v" + version;
   $("upd-text").textContent = "v" + version;

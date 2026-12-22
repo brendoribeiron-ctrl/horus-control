@@ -483,6 +483,27 @@ fn local_ip() -> LocalIp {
     LocalIp { main: main.or_else(|| all.first().cloned()), all }
 }
 
+/// O que este PC anuncia na rede: a porta e se esta esperando conexao.
+fn beacon_info() -> (String, &'static str) {
+    let c = Cfg::load().unwrap_or_else(|| Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, hk: DEFAULT_HK });
+    let port = if c.port.trim().is_empty() { "7777".to_string() } else { c.port.trim().to_string() };
+    let running = CHILD.lock().unwrap().is_some();
+    let waiting = c.mode == 1 || ((c.mode == 0 || c.mode == 4) && c.ip.trim().is_empty());
+    let state = if !running || c.mode == 3 { "parado" } else if waiting { "esperando" } else { "ativo" };
+    (port, state)
+}
+
+#[derive(Serialize)]
+struct PeersDto {
+    list: Vec<crate::discovery::Peer>,
+    listening: bool,
+}
+
+#[tauri::command]
+fn peers() -> PeersDto {
+    PeersDto { list: crate::discovery::peers(), listening: crate::discovery::listening() }
+}
+
 #[tauri::command]
 fn monitors() -> Vec<[i32; 4]> {
     crate::engine::own_monitors()
@@ -585,9 +606,10 @@ pub fn run() {
     crate::engine::show_cursor();
     let hidden = std::env::args().any(|a| a == "--autostart") && config_path().exists();
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![init, local_ip, monitors, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
+        .invoke_handler(tauri::generate_handler![init, local_ip, peers, monitors, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
+            crate::discovery::start(beacon_info);
             tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
                 .title("Horus-control")
                 .inner_size(1120.0, 760.0)

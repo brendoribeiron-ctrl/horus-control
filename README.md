@@ -30,6 +30,18 @@ argumentos mostra a janela; com argumentos roda como motor de linha de comando.
 Escolha o modo, a porta e uma senha (a mesma nos dois PCs). Um PC deixa o campo IP vazio
 (aguarda), o outro informa o IP do primeiro. A interface é feita em Tauri (HTML/CSS/JS em `ui/`).
 
+### Achar o outro PC
+
+Com o Horus aberto nos dois PCs, cada um aparece no cartao **Status** do outro, com o nome do PC,
+o IP e se esta esperando conexao. O botao **Conectar** preenche o IP e a porta e ja inicia; nao
+precisa digitar IP nem rodar ipconfig. O IP deste PC tambem fica no topo da tela (clique copia).
+
+Por baixo, cada Horus manda a cada 2 s um aviso UDP pequeno na rede local (porta 47777) com o nome
+do PC, a porta e o estado; nao vai senha nem nada secreto, e a conexao continua pedindo a senha e
+criptografada. Se o PC chegar por mais de uma placa (rede local e VPN como Radmin), vale o IP da
+mesma rede deste PC. Se o outro PC nao aparecer, confira se o Firewall do Windows liberou o Horus
+na rede privada.
+
 ### Monitores
 
 No quadro **Monitores**, os monitores deste PC aparecem em bege e os do outro PC em azul. Ao

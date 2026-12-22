@@ -198,3 +198,21 @@ input::placeholder { color: #55554f; }
 .tick.ip:hover b { text-decoration: underline; }
 .top > * { flex: none; white-space: nowrap; }
 .top > .grow { flex: 1; }
+
+/* PCs achados na rede (cartao Status) */
+.peers { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+.peers .hint { color: var(--dim); font-size: 10px; }
+.peer { display: flex; align-items: center; gap: 8px; padding: 5px 0; border-top: 1px solid var(--line); }
+.peer .pi { flex: 1; min-width: 0; }
+.peer b { display: block; font-weight: 400; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.peer small { display: block; color: var(--dim); font-size: 9.5px; }
+.peer small i { font-style: normal; }
+.peer small i.esperando { color: var(--warn); }
+.peer small i.ativo { color: var(--blue-hi); }
+.peer button { font-size: 10px; text-transform: uppercase; padding: 4px 8px; background: var(--blue); }
+.peer button:hover:not(:disabled) { background: var(--blue-hi); }
+.peer button.cur { background: none; border: 1px solid var(--line); color: var(--dim); }
+.status.ok .peer, .status.ctl .peer { border-color: rgba(255,255,255,.15); }
+.status.ok .peer small, .status.ctl .peer small, .status.ok .peers .hint, .status.ctl .peers .hint { color: #d9dde6; }
+.status.has-peers .big { font-size: 22px; }
+.status.has-peers .detail { margin-top: 4px; min-height: 0; }

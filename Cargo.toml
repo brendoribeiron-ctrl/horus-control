@@ -1,6 +1,6 @@
 [package]
 name = "horus-control"
-version = "0.6.7"
+version = "0.6.8"
 authors = ["Brendo/Pocoyo"]
 description = "Teclado, mouse e area de transferencia compartilhados entre PCs na rede local"
 license = "MIT"

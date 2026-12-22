@@ -5,6 +5,7 @@
 //                      chama o proprio executavel assim, escondido.
 #![windows_subsystem = "windows"]
 
+mod discovery;
 mod engine;
 mod gui;
 mod net;
