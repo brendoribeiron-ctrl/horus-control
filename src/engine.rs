@@ -73,6 +73,10 @@ struct State {
     // a troca pela borda so vale depois de o cursor se afastar da borda
     // (evita trocar sozinho assim que conecta, com o cursor encostado)
     armed: bool,
+    arm_from: Option<(i32, i32)>, // onde o cursor estava quando a troca foi desarmada
+    remote_mons: Vec<[i32; 4]>,   // monitores do outro PC (coordenadas dele): x, y, largura, altura
+    layout: Option<(i32, i32)>,   // onde fica a origem da tela do outro PC, nas coordenadas daqui
+    cfg_stamp: Option<std::time::SystemTime>,
     origin: (i32, i32), // centro do monitor de onde o cursor saiu (destino do atalho de voltar)
     // movimento do mouse acumulado para mandar em lotes (menos pacotes)
     pend: (i32, i32),
@@ -107,6 +111,41 @@ const HK_KEYS: [&str; 5] = ["hk_ret", "hk_switch", "hk_quit", "hk_send", "hk_hol
 fn config_file() -> std::path::PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
     std::path::Path::new(&base).join("horus-control").join("config.ini")
+}
+
+/// Arrumacao dos monitores gravada pela janela: monitores do outro PC e onde ele fica.
+fn load_layout() -> Option<(Vec<[i32; 4]>, Option<(i32, i32)>)> {
+    let txt = std::fs::read_to_string(config_file()).ok()?;
+    if !txt.contains("hk_hold=") {
+        return None; // arquivo sendo gravado agora: tenta de novo depois
+    }
+    let mut mons = Vec::new();
+    let mut layout = None;
+    for line in txt.lines() {
+        if let Some(v) = line.strip_prefix("remote_mons=") {
+            mons = parse_mons(v);
+        } else if let Some(v) = line.strip_prefix("layout=") {
+            let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if n.len() == 2 {
+                layout = Some((n[0], n[1]));
+            }
+        }
+    }
+    Some((mons, layout))
+}
+
+fn parse_mons(v: &str) -> Vec<[i32; 4]> {
+    v.split(';')
+        .filter_map(|m| {
+            let n: Vec<i32> = m.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (n.len() == 4 && n[2] > 0 && n[3] > 0).then(|| [n[0], n[1], n[2], n[3]])
+        })
+        .take(16)
+        .collect()
+}
+
+fn mons_text(list: &[[i32; 4]]) -> String {
+    list.iter().map(|m| format!("{},{},{},{}", m[0], m[1], m[2], m[3])).collect::<Vec<_>>().join(";")
 }
 
 /// Opcao "dois cursores" do vai e volta (ligada se nao estiver escrita no config.ini).
@@ -184,7 +223,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, two_cursors: true, ghost_on: false, ghost_drag: None, origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -293,6 +332,7 @@ pub fn engine_main() -> Result<()> {
         // atalhos (configuraveis pela aba "Atalhos" da janela; lidos do config.ini)
         let hk = load_hotkeys();
         st(|s| { s.hk = hk; s.two_cursors = load_two_cursors(); });
+        reload_layout(true);
         let (k_ret, k_switch, k_quit, k_send) = (hk[0], hk[1], hk[2], hk[3]);
         if RegisterHotKey(Some(hwnd), 1, to_mod(k_quit.mods), k_quit.vk).is_err() {
             println!("[aviso] {} (sair) ja esta em uso por outro programa", hk_name(k_quit));
@@ -462,6 +502,9 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     2 => flush_move(),
                     _ => {
                         tick();
+                        if st(|s| s.mode == Mode::Link) {
+                            reload_layout(false);
+                        }
                         if st(|s| s.ghost_on && s.ctl != Ctl::Controlled) {
                             end_ghost("estado de controle mudou");
                         }
@@ -489,28 +532,6 @@ fn vscreen() -> (i32, i32, i32, i32) {
         let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
         (l, t, l + w - 1, t + h - 1)
-    }
-}
-
-fn at_edge(side: Side, p: POINT, dx: i32, dy: i32) -> bool {
-    let (l, t, r, b) = vscreen();
-    match side {
-        Side::Right => p.x >= r && dx > 0,
-        Side::Left => p.x <= l && dx < 0,
-        Side::Top => p.y <= t && dy < 0,
-        Side::Bottom => p.y >= b && dy > 0,
-    }
-}
-
-/// true se o cursor esta a mais de 40 px da borda por onde se troca de PC
-fn far_from_edge(side: Side, p: POINT) -> bool {
-    let (l, t, r, b) = vscreen();
-    let m = 40;
-    match side {
-        Side::Right => p.x < r - m,
-        Side::Left => p.x > l + m,
-        Side::Top => p.y > t + m,
-        Side::Bottom => p.y < b - m,
     }
 }
 
@@ -564,6 +585,207 @@ pub fn show_cursor() {
     CURSOR_HIDDEN.store(false, Ordering::SeqCst);
     unsafe {
         let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+}
+
+// ---------------------------------------------------------------- monitores dos dois PCs
+
+/// Retangulo [esq, topo, dir, baixo) (direita e baixo exclusivos).
+#[derive(Clone, Copy)]
+struct Rc { l: i32, t: i32, r: i32, b: i32 }
+
+impl Rc {
+    fn has(&self, x: i32, y: i32) -> bool { x >= self.l && x < self.r && y >= self.t && y < self.b }
+    fn clamp(&self, x: i32, y: i32) -> (i32, i32) { (x.clamp(self.l, self.r - 1), y.clamp(self.t, self.b - 1)) }
+    fn of(m: [i32; 4]) -> Rc { Rc { l: m[0], t: m[1], r: m[0] + m[2], b: m[1] + m[3] } }
+}
+
+/// Monitores deste PC, como o Windows os arruma.
+pub fn own_monitors() -> Vec<[i32; 4]> {
+    unsafe extern "system" fn cb(_m: HMONITOR, _dc: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
+        unsafe {
+            let v = &mut *(data.0 as *mut Vec<[i32; 4]>);
+            let r = &*r;
+            v.push([r.left, r.top, r.right - r.left, r.bottom - r.top]);
+        }
+        TRUE
+    }
+    let mut v: Vec<[i32; 4]> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    if v.is_empty() {
+        let (l, t, r, b) = vscreen();
+        v.push([l, t, r - l + 1, b - t + 1]);
+    }
+    v
+}
+
+fn own_rects() -> Vec<Rc> {
+    own_monitors().into_iter().map(Rc::of).collect()
+}
+
+/// Monitores do outro PC nas coordenadas daqui. Sem arrumacao gravada, ficam encostados
+/// no lado escolhido (como era antes).
+fn remote_rects() -> Vec<Rc> {
+    let (mons, layout, side) = st(|s| (s.remote_mons.clone(), s.layout, s.side));
+    let mons = if mons.is_empty() {
+        // ainda nao chegou a lista do outro PC: supoe um monitor do tamanho do principal daqui
+        let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        vec![[0, 0, w, h]]
+    } else {
+        mons
+    };
+    let (ox, oy) = layout.unwrap_or_else(|| auto_layout(&own_monitors(), &mons, side));
+    mons.iter().map(|m| Rc::of([m[0] + ox, m[1] + oy, m[2], m[3]])).collect()
+}
+
+fn bbox(list: &[[i32; 4]]) -> Rc {
+    let mut b = Rc { l: i32::MAX, t: i32::MAX, r: i32::MIN, b: i32::MIN };
+    for m in list {
+        let r = Rc::of(*m);
+        b = Rc { l: b.l.min(r.l), t: b.t.min(r.t), r: b.r.max(r.r), b: b.b.max(r.b) };
+    }
+    b
+}
+
+/// Arrumacao padrao: o bloco do outro PC encostado no lado escolhido, alinhado pelo topo/esquerda.
+fn auto_layout(own: &[[i32; 4]], remote: &[[i32; 4]], side: Side) -> (i32, i32) {
+    let (o, r) = (bbox(own), bbox(remote));
+    match side {
+        Side::Right => (o.r - r.l, o.t - r.t),
+        Side::Left => (o.l - r.r, o.t - r.t),
+        Side::Top => (o.l - r.l, o.t - r.b),
+        Side::Bottom => (o.l - r.l, o.b - r.t),
+    }
+}
+
+enum Route {
+    Stay,
+    Here(i32, i32),  // continua neste PC, neste ponto
+    There(i32, i32), // vai para o outro PC, neste ponto (coordenadas dele)
+}
+
+/// O cursor em p empurrou para (p + d) e saiu dos monitores daqui. Para onde ele vai?
+/// 1) se cair num monitor do outro PC, vai para la, no ponto exato;
+/// 2) se sair pela ponta do conjunto todo (no eixo em que o outro PC esta), da a volta
+///    e entra pela outra ponta (o ciclo sem fim);
+/// 3) senao, fica.
+fn route(p: POINT, dx: i32, dy: i32) -> Route {
+    let own = own_rects();
+    let remote = remote_rects();
+    let (ox, oy) = st(|s| s.layout).unwrap_or_else(|| {
+        let (mons, side) = st(|s| (s.remote_mons.clone(), s.side));
+        if mons.is_empty() { let r = remote_rects()[0]; (r.l, r.t) } else { auto_layout(&own_monitors(), &mons, side) }
+    });
+    let q = (p.x + dx, p.y + dy);
+    if own.iter().any(|r| r.has(q.0, q.1)) {
+        return Route::Here(q.0, q.1);
+    }
+    if let Some(r) = remote.iter().find(|r| r.has(q.0, q.1)) {
+        let (x, y) = r.clamp(q.0, q.1);
+        return Route::There(x - ox, y - oy);
+    }
+    // eixo do ciclo: onde o outro PC esta em relacao a este
+    let (a, b) = (bbox(&own.iter().map(|r| [r.l, r.t, r.r - r.l, r.b - r.t]).collect::<Vec<_>>()),
+                  bbox(&remote.iter().map(|r| [r.l, r.t, r.r - r.l, r.b - r.t]).collect::<Vec<_>>()));
+    let horizontal = ((a.l + a.r) - (b.l + b.r)).abs() >= ((a.t + a.b) - (b.t + b.b)).abs();
+    let all: Vec<(Rc, bool)> = own.iter().map(|r| (*r, false)).chain(remote.iter().map(|r| (*r, true))).collect();
+    let pick = |hit: Option<&(Rc, bool)>, x: i32, y: i32| -> Route {
+        match hit {
+            Some((r, far)) => {
+                let (x, y) = r.clamp(x, y);
+                if *far { Route::There(x - ox, y - oy) } else { Route::Here(x, y) }
+            }
+            None => Route::Stay,
+        }
+    };
+    if horizontal && dx != 0 {
+        let y = q.1;
+        let row = |r: &Rc| y >= r.t && y < r.b;
+        // so da a volta se nao houver mais nenhum monitor adiante nesta altura
+        let ahead = all.iter().any(|(r, _)| row(r) && if dx > 0 { r.l >= q.0 } else { r.r <= q.0 + 1 });
+        if !ahead {
+            let hit = if dx > 0 {
+                all.iter().filter(|(r, _)| row(r)).min_by_key(|(r, _)| r.l)
+            } else {
+                all.iter().filter(|(r, _)| row(r)).max_by_key(|(r, _)| r.r)
+            };
+            let x = if dx > 0 { i32::MIN } else { i32::MAX };
+            return pick(hit, x, y);
+        }
+    } else if !horizontal && dy != 0 {
+        let x = q.0;
+        let col = |r: &Rc| x >= r.l && x < r.r;
+        let ahead = all.iter().any(|(r, _)| col(r) && if dy > 0 { r.t >= q.1 } else { r.b <= q.1 + 1 });
+        if !ahead {
+            let hit = if dy > 0 {
+                all.iter().filter(|(r, _)| col(r)).min_by_key(|(r, _)| r.t)
+            } else {
+                all.iter().filter(|(r, _)| col(r)).max_by_key(|(r, _)| r.b)
+            };
+            let y = if dy > 0 { i32::MIN } else { i32::MAX };
+            return pick(hit, x, y);
+        }
+    }
+    Route::Stay
+}
+
+/// Ponto valido mais perto de q, sem sair do monitor onde p esta (bordas internas sem vizinho).
+fn clamp_own(p: (i32, i32), q: (i32, i32)) -> (i32, i32) {
+    let own = own_rects();
+    if own.iter().any(|r| r.has(q.0, q.1)) {
+        return q;
+    }
+    match own.iter().find(|r| r.has(p.0, p.1)).or(own.first()) {
+        Some(r) => r.clamp(q.0, q.1),
+        None => q,
+    }
+}
+
+/// A troca so vale depois de o cursor andar uns 40 px desde que ela foi desarmada
+/// (cursor encostado na borda ao conectar, ou logo depois de voltar, nao troca sozinho).
+fn check_armed(p: POINT) -> bool {
+    st(|s| {
+        if s.armed {
+            return true;
+        }
+        match s.arm_from {
+            None => s.arm_from = Some((p.x, p.y)),
+            Some((x, y)) => {
+                if (p.x - x).abs() + (p.y - y).abs() > 40 {
+                    s.armed = true;
+                    s.arm_from = None;
+                }
+            }
+        }
+        s.armed
+    })
+}
+
+/// Le de novo a arrumacao se a janela gravou o arquivo; se mudou, avisa o outro PC.
+fn reload_layout(first: bool) {
+    let stamp = std::fs::metadata(config_file()).and_then(|m| m.modified()).ok();
+    if !first && stamp == st(|s| s.cfg_stamp) {
+        return;
+    }
+    let Some((mons, layout)) = load_layout() else { return };
+    let changed = st(|s| {
+        s.cfg_stamp = stamp;
+        if !mons.is_empty() && s.remote_mons.is_empty() {
+            s.remote_mons = mons;
+        }
+        let changed = layout.is_some() && layout != s.layout;
+        if layout.is_some() {
+            s.layout = layout;
+        }
+        changed
+    });
+    if changed && !first && st(|s| s.connected && s.mode == Mode::Link) {
+        if let Some((x, y)) = layout {
+            net::send(&Msg::Layout(x, y));
+            println!("[monitores] arrumacao enviada ao outro PC");
+        }
     }
 }
 
@@ -678,7 +900,7 @@ fn wants_control_back(dx: i32, dy: i32) -> bool {
 
 unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
     unsafe {
-        let (ctl, side, connected) = st(|s| (s.ctl, s.side, s.connected));
+        let (ctl, connected) = st(|s| (s.ctl, s.connected));
         match ctl {
             Ctl::Local => {
                 if !connected || !relative || (dx == 0 && dy == 0) {
@@ -690,22 +912,10 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
                 }
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
-                // "armar": so vale a troca depois de o cursor se afastar da borda.
-                // Assim, cursor ja encostado na borda quando conecta (ou logo apos
-                // voltar) nao dispara a troca sozinho.
-                if !st(|s| s.armed) {
-                    if far_from_edge(side, p) && far_from_edge(side.flip(), p) {
-                        st(|s| s.armed = true);
-                    }
+                if !check_armed(p) {
                     return;
                 }
-                // ciclo: a borda de frente para o outro PC vai para ele; a borda oposta
-                // (o fim da fila) tambem vai, entrando pelo lado oposto de la, sem fim.
-                if at_edge(side, p, dx, dy) {
-                    enter_remote(ratio_of(side, p), false);
-                } else if at_edge(side.flip(), p, dx, dy) {
-                    enter_remote(ratio_of(side, p), true);
-                }
+                cross_from_here(p, dx, dy);
             }
             Ctl::Remote => {
                 if relative && (dx != 0 || dy != 0) {
@@ -735,19 +945,15 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
                 }
                 let mut p = POINT::default();
                 let _ = GetCursorPos(&mut p);
-                if !st(|s| s.armed) {
-                    if far_from_edge(side, p) && far_from_edge(side.flip(), p) {
-                        st(|s| s.armed = true);
-                    }
+                if !check_armed(p) {
                     return;
                 }
-                let near = at_edge(side, p, dx, dy);
-                if near || at_edge(side.flip(), p, dx, dy) {
+                if let Route::There(x, y) = route_if_outside(p, dx, dy) {
                     release_all_keys();
                     end_ghost("o mouse deste PC atravessou a borda");
                     st(|s| s.ctl = Ctl::Local);
                     net::send(&Msg::Release); // o mouse de la volta para la
-                    enter_remote(ratio_of(side, p), !near);
+                    enter_remote_at(x, y);
                 }
             }
             Ctl::Controlled => {
@@ -759,13 +965,9 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
                     st(|s| { s.ctl = Ctl::Local; s.armed = true; });
                     let mut p = POINT::default();
                     let _ = GetCursorPos(&mut p);
-                    net::send(&Msg::Leave(ratio_of(side, p)));
+                    net::send(&Msg::Release);
                     println!("[controle] mouse deste PC usado: controle de volta aqui");
-                    if at_edge(side, p, dx, dy) {
-                        enter_remote(ratio_of(side, p), false);
-                    } else if at_edge(side.flip(), p, dx, dy) {
-                        enter_remote(ratio_of(side, p), true);
-                    }
+                    cross_from_here(p, dx, dy);
                 }
             }
         }
@@ -774,12 +976,53 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
 
 // ---------------------------------------------------------------- troca de controle
 
+/// So calcula a rota se o movimento sai dos monitores daqui.
+fn route_if_outside(p: POINT, dx: i32, dy: i32) -> Route {
+    let q = (p.x + dx, p.y + dy);
+    if own_rects().iter().any(|r| r.has(q.0, q.1)) {
+        return Route::Stay;
+    }
+    route(p, dx, dy)
+}
+
+/// Cursor deste PC empurrando a borda: vai para o outro PC ou da a volta aqui mesmo.
+unsafe fn cross_from_here(p: POINT, dx: i32, dy: i32) {
+    unsafe {
+        match route_if_outside(p, dx, dy) {
+            Route::There(x, y) => enter_remote_at(x, y),
+            Route::Here(x, y) => {
+                let _ = SetCursorPos(x, y);
+                st(|s| { s.armed = false; s.arm_from = None; });
+            }
+            Route::Stay => {}
+        }
+    }
+}
+
+unsafe fn enter_remote_at(x: i32, y: i32) {
+    unsafe {
+        if begin_remote() {
+            net::send(&Msg::EnterAt(x, y));
+        }
+    }
+}
+
+
 unsafe fn enter_remote(ratio: u16, far: bool) {
+    unsafe {
+        if begin_remote() {
+            net::send(&if far { Msg::EnterFar(ratio) } else { Msg::Enter(ratio) });
+        }
+    }
+}
+
+/// Assume o controle do outro PC (a mensagem de entrada e mandada por quem chama).
+unsafe fn begin_remote() -> bool {
     unsafe {
         // so assume o controle com o outro PC conectado: sem isso, os hooks engoliriam
         // o mouse e o teclado daqui sem ninguem receber.
         if !st(|s| s.connected) {
-            return;
+            return false;
         }
         let origin = monitor_center_at_cursor();
         let hwnd = st(|s| {
@@ -788,14 +1031,15 @@ unsafe fn enter_remote(ratio: u16, far: bool) {
             s.mods = (false, false, false);
             s.pend = (0, 0);
             s.armed = false;
+            s.arm_from = None;
             s.hwnd
         });
-        net::send(&if far { Msg::EnterFar(ratio) } else { Msg::Enter(ratio) });
         install_hooks();
         hide_cursor();
         SetTimer(Some(hwnd), 2, 8, None); // descarrega movimentos acumulados
         let name = hk_name(st(|s| s.hk[0]));
         println!("[controle] agora controlando o OUTRO PC. Volte com: {name}");
+        true
     }
 }
 
@@ -997,8 +1241,11 @@ unsafe fn handle_msg(m: Msg) {
         let (mode, side) = st(|s| (s.mode, s.side));
         match m {
             Msg::Connected(peer) => {
-                st(|s| s.connected = true);
+                st(|s| { s.connected = true; s.armed = false; s.arm_from = None; });
                 println!("[rede] pareado com o outro PC");
+                if mode == Mode::Link {
+                    net::send(&Msg::Monitors(own_monitors()));
+                }
                 if mode == Mode::Link && peer != side.opposite_id() {
                     println!(
                         "[aviso] Conectado, mas os lados nao combinam: aqui o outro PC fica {} e la este PC fica {} (deveriam ser opostos).",
@@ -1045,6 +1292,52 @@ unsafe fn handle_msg(m: Msg) {
                     let _ = SetCursorPos(x, y);
                 }
             }
+            Msg::Monitors(list) if mode == Mode::Link => {
+                let n = list.len();
+                st(|s| s.remote_mons = list.clone());
+                println!("[monitores] o outro PC tem {n} monitor{}", if n == 1 { "" } else { "es" });
+                println!("@remote_mons {}", mons_text(&list));
+                // quem esperou a conexao decide a arrumacao inicial; quem conectou segue
+                if !net::IS_CONNECTOR.load(Ordering::SeqCst) {
+                    let (ox, oy) = st(|s| s.layout).unwrap_or_else(|| auto_layout(&own_monitors(), &list, side));
+                    st(|s| s.layout = Some((ox, oy)));
+                    net::send(&Msg::Layout(ox, oy));
+                    println!("@layout {ox},{oy}");
+                }
+            }
+            Msg::Layout(x, y) if mode == Mode::Link => {
+                // o outro PC diz onde ESTE PC fica nas coordenadas dele; aqui e o inverso
+                st(|s| s.layout = Some((-x, -y)));
+                println!("@layout {},{}", -x, -y);
+            }
+            Msg::EnterAt(x, y) if mode == Mode::Link => {
+                if st(|s| s.ctl) == Ctl::Remote {
+                    if net::IS_CONNECTOR.load(Ordering::SeqCst) {
+                        println!("[controle] os dois PCs tentaram assumir juntos; este cedeu.");
+                        leave_remote(None);
+                    } else {
+                        println!("[controle] os dois PCs tentaram assumir juntos; este continua no controle.");
+                        net::send(&Msg::Release);
+                        return;
+                    }
+                }
+                st(|s| { s.ctl = Ctl::Controlled; s.armed = false; s.arm_from = None; });
+                let (x, y) = clamp_own((x, y), (x, y));
+                if st(|s| s.two_cursors) {
+                    st(|s| { s.pos2 = (x, y); s.ghost_on = true; s.ghost_drag = None; });
+                    println!("[2o cursor] o mouse do outro PC chegou aqui (cursor vermelho)");
+                    move_overlay();
+                } else {
+                    let _ = SetCursorPos(x, y);
+                }
+            }
+            Msg::LeaveAt(x, y) if mode == Mode::Link => {
+                if st(|s| s.ctl) == Ctl::Remote {
+                    leave_remote(None);
+                    let (x, y) = clamp_own((x, y), (x, y));
+                    let _ = SetCursorPos(x, y);
+                }
+            }
             Msg::LeaveHome if mode == Mode::Link => {
                 if st(|s| s.ctl) == Ctl::Remote {
                     leave_remote(None);
@@ -1078,28 +1371,27 @@ unsafe fn handle_msg(m: Msg) {
                 } else {
                     let _ = GetCursorPos(&mut p);
                 }
-                if at_edge(side, p, dx, dy) || at_edge(side.flip(), p, dx, dy) {
-                    end_ghost("voltou pela borda");
-                }
-                if at_edge(side, p, dx, dy) {
-                    release_all_keys();
-                    st(|s| { s.ctl = Ctl::Local; s.armed = false; });
-                    net::send(&Msg::Leave(ratio_of(side, p)));
-                } else if at_edge(side.flip(), p, dx, dy) {
-                    release_all_keys();
-                    st(|s| { s.ctl = Ctl::Local; s.armed = false; });
-                    net::send(&Msg::LeaveFar(ratio_of(side, p)));
-                } else if ghost {
-                    let (l, t, r, b) = vscreen();
-                    st(|s| s.pos2 = ((p.x + dx).clamp(l, r), (p.y + dy).clamp(t, b)));
+                // fora dos monitores daqui: volta para o PC de origem, da a volta ou para na borda
+                let target = match route_if_outside(p, dx, dy) {
+                    Route::There(x, y) => {
+                        end_ghost("voltou para o outro PC");
+                        release_all_keys();
+                        st(|s| { s.ctl = Ctl::Local; s.armed = false; s.arm_from = None; });
+                        net::send(&Msg::LeaveAt(x, y));
+                        return;
+                    }
+                    Route::Here(x, y) => (x, y),
+                    Route::Stay => clamp_own((p.x, p.y), (p.x + dx, p.y + dy)),
+                };
+                if ghost {
+                    st(|s| s.pos2 = target);
                     move_overlay();
                     if st(|s| s.ghost_drag.is_some()) {
                         let g = st(|s| s.pos2);
                         let _ = SetCursorPos(g.0, g.1); // arrastando: o cursor real segue o vermelho
                     }
                 } else {
-                    let (l, t, r, b) = vscreen();
-                    let _ = SetCursorPos((p.x + dx).clamp(l, r), (p.y + dy).clamp(t, b));
+                    let _ = SetCursorPos(target.0, target.1);
                 }
             }
             Msg::Button(f, d) if mode == Mode::Link && st(|s| s.ctl) == Ctl::Controlled => {

@@ -1,13 +1,13 @@
 [package]
 name = "horus-control"
-version = "0.5.6"
+version = "0.6.0"
 description = "Teclado, mouse e area de transferencia compartilhados entre PCs na rede local"
 license = "MIT"
 repository = "https://github.com/brendoribeiron-ctrl/horus-control"
 edition = "2024"
 
 [build-dependencies]
-winresource = "0.1"
+tauri-build = { version = "2", features = [] }
 
 [profile.release]
 opt-level = "s"
@@ -17,8 +17,9 @@ strip = true
 panic = "abort"
 
 [dependencies]
-dioxus = { version = "0.7", default-features = false, features = ["desktop", "macro", "hooks", "signals", "html", "launch", "document"] }
-tokio = { version = "1", features = ["sync", "time"] }
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 chacha20poly1305 = "0.11.0"
 getrandom = "0.2"
 sha2 = "0.11.3"

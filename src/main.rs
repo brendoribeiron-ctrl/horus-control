@@ -1,5 +1,5 @@
 // Horus-control: um unico executavel.
-//   sem argumentos  -> abre a interface (Dioxus + bandeja; janela nativa se faltar o WebView2)
+//   sem argumentos  -> abre a interface (Tauri + bandeja; janela nativa se faltar o WebView2)
 //   com argumentos  -> roda como motor (linha de comando); a interface tambem
 //                      chama o proprio executavel assim, escondido.
 #![windows_subsystem = "windows"]

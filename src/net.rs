@@ -39,6 +39,10 @@ pub enum Msg {
     ClipImg(Vec<u8>),     // imagem da area de transferencia (DIB)
     Ping,                 // batimento: mantem a conexao viva e detecta quedas
     M2(u16, i16, i16, u16), // modo "segundo mouse": flags, dx, dy, dado
+    EnterAt(i32, i32),    // o controle entrou neste PC neste ponto (coordenadas de quem recebe)
+    LeaveAt(i32, i32),    // o controle volta para o PC de origem neste ponto (coordenadas dele)
+    Monitors(Vec<[i32; 4]>), // monitores de quem manda: x, y, largura, altura
+    Layout(i32, i32),     // onde fica a origem da tela de quem RECEBE, nas coordenadas de quem manda
     // eventos internos (nao vao pela rede)
     Connected(u8),
     Disconnected,
@@ -79,6 +83,15 @@ impl Msg {
             Msg::LeaveHome => v.push(13),
             Msg::EnterFar(r) => { v.push(11); v.extend(r.to_le_bytes()); }
             Msg::LeaveFar(r) => { v.push(12); v.extend(r.to_le_bytes()); }
+            Msg::EnterAt(x, y) => { v.push(18); v.extend(x.to_le_bytes()); v.extend(y.to_le_bytes()); }
+            Msg::LeaveAt(x, y) => { v.push(19); v.extend(x.to_le_bytes()); v.extend(y.to_le_bytes()); }
+            Msg::Layout(x, y) => { v.push(21); v.extend(x.to_le_bytes()); v.extend(y.to_le_bytes()); }
+            Msg::Monitors(list) => {
+                v.push(20);
+                for m in list.iter().take(16) {
+                    for n in m { v.extend(n.to_le_bytes()); }
+                }
+            }
             Msg::M2(f, x, y, d) => {
                 v.push(9);
                 v.extend(f.to_le_bytes()); v.extend(x.to_le_bytes());
@@ -92,6 +105,7 @@ impl Msg {
     fn decode(b: &[u8]) -> Option<Msg> {
         let u16at = |i: usize| -> Option<u16> { Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?])) };
         let i16at = |i: usize| -> Option<i16> { Some(i16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?])) };
+        let i32at = |i: usize| -> Option<i32> { Some(i32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) };
         Some(match *b.first()? {
             1 => Msg::Hello(*b.get(1)?),
             2 => Msg::Enter(u16at(1)?),
@@ -132,6 +146,18 @@ impl Msg {
             13 => Msg::LeaveHome,
             11 => Msg::EnterFar(u16at(1)?),
             12 => Msg::LeaveFar(u16at(1)?),
+            18 => Msg::EnterAt(i32at(1)?, i32at(5)?),
+            19 => Msg::LeaveAt(i32at(1)?, i32at(5)?),
+            21 => Msg::Layout(i32at(1)?, i32at(5)?),
+            20 => {
+                let n = ((b.len() - 1) / 16).min(16);
+                let mut list = Vec::with_capacity(n);
+                for k in 0..n {
+                    let at = 1 + k * 16;
+                    list.push([i32at(at)?, i32at(at + 4)?, i32at(at + 8)?, i32at(at + 12)?]);
+                }
+                Msg::Monitors(list)
+            }
             _ => return None,
         })
     }

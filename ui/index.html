@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Horus-control</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="board">
+
+  <header class="top">
+    <div class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="tick"><small>Modo</small><b id="t-mode">-</b></div>
+    <div class="tick"><small>Porta</small><b id="t-port">-</b></div>
+    <div class="tick"><small>Monitores</small><b id="t-mons">-</b></div>
+    <span class="sep"></span>
+    <div class="tick"><small>Admin</small><b id="t-admin">-</b></div>
+    <div class="tick"><small>Ativo ha</small><b id="t-up">--:--</b></div>
+    <div class="grow"></div>
+    <div class="who"><span class="dot" id="t-dot"></span><div><b id="t-state">PARADO</b><small id="t-sub">-</small></div></div>
+    <button class="go" id="go">Iniciar</button>
+    <button class="pill" id="upd" title="Procurar atualizacao no GitHub"><span id="upd-text">v-</span><span class="arr">&#8599;</span></button>
+    <button class="quit" id="quit" title="Encerra o programa e o motor">Sair</button>
+  </header>
+
+  <main class="grid">
+
+    <section class="card status" id="c-status">
+      <h2>Status</h2>
+      <div class="big" id="s-title">PARADO</div>
+      <p class="detail" id="s-detail">Escolha o modo e clique em Iniciar.</p>
+    </section>
+
+    <section class="card mon" id="c-mon">
+      <h2>
+        <span>Monitores</span>
+        <span class="legend"><i class="own"></i>Este PC<i class="rem"></i>Outro PC</span>
+        <span class="tools">
+          <button class="mini" id="mon-add" title="Adicionar um monitor ao outro PC">+ Monitor</button>
+          <button class="mini" id="mon-del" title="Tirar o ultimo monitor do outro PC">- Monitor</button>
+          <button class="mini" id="mon-auto" title="Encostar o outro PC do lado direito de novo">Reiniciar</button>
+        </span>
+      </h2>
+      <svg id="canvas" xmlns="http://www.w3.org/2000/svg"></svg>
+      <p class="note" id="mon-note">Arraste os monitores azuis para onde o outro PC fica na sua mesa. O cursor passa onde as bordas se encostam.</p>
+      <div class="mon-off" id="mon-off">Os monitores so valem no modo Vai e volta</div>
+    </section>
+
+    <section class="card modes">
+      <h2>Modo <span class="count" id="m-count">01 / 05</span></h2>
+      <ul id="modes"></ul>
+    </section>
+
+    <section class="card conn">
+      <h2>Conexao</h2>
+      <label class="field"><small id="ip-label">IP do outro PC</small><input id="ip" placeholder="ex.: 192.168.0.12" spellcheck="false"></label>
+      <div class="row">
+        <label class="field port"><small>Porta</small><input id="port" inputmode="numeric" maxlength="5"></label>
+        <label class="field grow"><small>Senha</small>
+          <span class="pw"><input id="pass" type="password" spellcheck="false"><button id="showpass" class="mini">Ver</button></span>
+        </label>
+      </div>
+      <p class="note" id="conn-note"></p>
+    </section>
+
+    <section class="card keys">
+      <h2>Atalhos <button class="mini" id="hk-reset">Padrao</button></h2>
+      <div id="hks"></div>
+      <p class="note" id="hk-hint">Ctrl+Alt+End sempre devolve o controle ao PC de origem.</p>
+    </section>
+
+    <section class="card opts">
+      <h2>Opcoes</h2>
+      <label class="toggle" id="o-two"><input type="checkbox" id="two"><span class="sw"></span>
+        <span><b>Dois cursores</b><small>O mouse do outro PC vira um cursor vermelho aqui.</small></span></label>
+      <label class="toggle"><input type="checkbox" id="auto"><span class="sw"></span>
+        <span><b>Iniciar com o Windows</b><small>Abre na bandeja, sem pedir administrador.</small></span></label>
+    </section>
+
+    <section class="card log">
+      <h2>Registro <button class="mini" id="log-clear">Limpar</button></h2>
+      <pre id="log"></pre>
+    </section>
+
+  </main>
+  <p class="admin-warn" id="admin-warn" hidden>Sem administrador: janelas de administrador (como o Gerenciador de Tarefas) nao serao controladas. Abra pelo atalho normal e aceite o aviso do Windows.</p>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

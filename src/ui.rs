@@ -1,49 +1,23 @@
-// Interface do Horus-control (Dioxus desktop). Ela nao mexe em mouse nem teclado:
-// abre este mesmo executavel como motor (engine.rs), escondido, e mostra o que ele diz.
+// Interface do Horus-control (Tauri: a tela fica em ui/, em HTML/CSS/JS). Ela nao mexe em
+// mouse nem teclado: abre este mesmo executavel como motor (engine.rs), escondido, e mostra o que ele diz.
 
 use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
-use dioxus::desktop::trayicon::{init_tray_icon, menu::{Menu, MenuItem}, Icon, TrayIconEvent, MouseButton, MouseButtonState};
-use dioxus::desktop::{use_tray_icon_event_handler, use_tray_menu_event_handler, use_window};
-use dioxus::desktop::{Config, LogicalSize, WindowBuilder, WindowCloseBehaviour};
-use dioxus::prelude::*;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::System::Registry::*;
 use windows::core::w;
 
 use crate::engine::{hk_name, Hk, DEFAULT_HK};
 
-const CSS: &str = include_str!("ui.css");
-
-const MODES: [(&str, &str); 5] = [
-    ("Vai e volta", "Um mouse e um teclado controlam os dois PCs, passando pela borda da tela."),
-    ("Receber mouse 2", "Este PC tem o monitor; o mouse de outro PC aparece aqui como segundo cursor."),
-    ("Enviar mouse 2", "Este PC tem o mouse; ele controla o segundo cursor do PC que recebe."),
-    ("2 mouses neste PC", "Dois mouses ligados a este PC, cada um com seu cursor. Nao usa rede."),
-    ("2 cursores nos 2 PCs", "Cada PC mostra o cursor do outro. Segure uma tecla para o seu mouse mexer o cursor do outro."),
-];
-
-const HK_ROWS: [(&str, &str); 5] = [
-    ("Voltar ao PC de origem", "Leva o cursor ao meio do monitor de origem."),
-    ("Alternar entre os PCs", "Passa o controle sem usar a borda."),
-    ("Sair do programa", ""),
-    ("Ligar/desligar envio", "So no modo Enviar mouse 2."),
-    ("Segurar: mexer o cursor do outro", "So no modo 2 cursores. Aceita Ctrl, Alt ou Shift direitos."),
-];
-
 // ---------------------------------------------------------------- motor (processo filho)
 
-enum Ev {
-    Line(String),
-    Died,
-}
-
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
-static TX: OnceLock<UnboundedSender<Ev>> = OnceLock::new();
-static RX: Mutex<Option<UnboundedReceiver<Ev>>> = Mutex::new(None);
+static APP: OnceLock<AppHandle> = OnceLock::new();
+static RELEASE: Mutex<Option<crate::updater::Release>> = Mutex::new(None);
 
 /// Poe o motor num Job Object do Windows: se a interface fechar de qualquer jeito (botao X,
 /// Gerenciador de Tarefas, queda), o Windows encerra o motor junto e nada fica em segundo plano.
@@ -69,15 +43,6 @@ fn kill_with_us(child: &Child) {
             let _ = AssignProcessToJobObject(HANDLE(job as *mut _), HANDLE(child.as_raw_handle()));
         }
     }
-}
-
-#[derive(Clone, PartialEq)]
-enum Upd {
-    Idle,
-    Busy(&'static str),
-    Latest,
-    Available(crate::updater::Release),
-    Error(String),
 }
 
 /// Encerra de vez: motor e interface.
@@ -124,16 +89,20 @@ fn start_engine(mode: usize, ip: &str, port: &str, pass: &str, side: u8) -> Resu
     ];
     kill_with_us(&child);
     *CHILD.lock().unwrap() = Some(child);
-    let tx = TX.get().unwrap().clone();
     for (i, r) in readers.into_iter().flatten().enumerate() {
-        let tx = tx.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(r).lines().map_while(|l| l.ok()) {
-                let _ = tx.send(Ev::Line(line));
+                if let Some(app) = APP.get() {
+                    let _ = app.emit("engine-line", line);
+                }
             }
             // fim da saida sem ninguem ter chamado stop_engine: o motor caiu
             if i == 0 && CHILD.lock().unwrap().is_some() {
-                let _ = tx.send(Ev::Died);
+                CHILD.lock().unwrap().take();
+                crate::engine::show_cursor();
+                if let Some(app) = APP.get() {
+                    let _ = app.emit("engine-died", ());
+                }
             }
         });
     }
@@ -158,13 +127,15 @@ struct Cfg {
     side: u8,
     auto: bool,
     two: bool, // vai e volta: o mouse que chega do outro PC vira um 2o cursor
+    remote: String,              // monitores do outro PC: x,y,w,h;...
+    layout: Option<(i32, i32)>,  // origem da tela do outro PC nas coordenadas daqui
     hk: [Hk; 5],
 }
 
 impl Cfg {
     fn load() -> Option<Cfg> {
         let txt = std::fs::read_to_string(config_path()).ok()?;
-        let mut c = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, hk: DEFAULT_HK };
+        let mut c = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, remote: String::new(), layout: None, hk: DEFAULT_HK };
         for line in txt.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
@@ -175,6 +146,13 @@ impl Cfg {
                 "side" => c.side = v.parse::<u8>().unwrap_or(1).min(3),
                 "auto" => c.auto = v == "1",
                 "two_cursors" => c.two = v != "0",
+                "remote_mons" => c.remote = v.into(),
+                "layout" => {
+                    let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    if n.len() == 2 {
+                        c.layout = Some((n[0], n[1]));
+                    }
+                }
                 other => {
                     if let (Some(i), Some((m, vk))) = (HK_KEYS.iter().position(|x| *x == other), v.split_once(':')) {
                         if let (Ok(m), Ok(vk)) = (m.parse::<u32>(), vk.parse::<u32>()) {
@@ -198,6 +176,11 @@ impl Cfg {
             "mode={}\nip={}\nport={}\npass={}\nside={}\nauto={}\ntwo_cursors={}\n",
             self.mode, self.ip, self.port, self.pass, self.side, self.auto as u8, self.two as u8
         );
+        t += &format!("remote_mons={}\n", self.remote);
+        if let Some((x, y)) = self.layout {
+            t += &format!("layout={x},{y}\n");
+        }
+        // hk_hold e a ultima linha: o motor so le o arquivo quando ela ja esta la
         for (k, h) in HK_KEYS.iter().zip(self.hk.iter()) {
             t += &format!("{k}={}:{}\n", h.mods, h.vk);
         }
@@ -383,21 +366,155 @@ fn code_to_vk(code: &str, solo: bool) -> Option<u32> {
     })
 }
 
-// ---------------------------------------------------------------- estado visual
 
-#[derive(Clone, PartialEq)]
-struct Status {
-    kind: &'static str, // idle | wait | ok | err | ctl
-    title: String,
-    detail: String,
+// ---------------------------------------------------------------- ponte com a tela (ui/app.js)
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+struct HkDto {
+    mods: u32,
+    vk: u32,
 }
 
-fn status(kind: &'static str, title: &str, detail: &str) -> Status {
-    Status { kind, title: title.into(), detail: detail.into() }
+#[derive(Serialize, Deserialize, Clone)]
+struct CfgDto {
+    mode: usize,
+    ip: String,
+    port: String,
+    pass: String,
+    side: u8,
+    auto: bool,
+    two: bool,
+    remote: Vec<[i32; 4]>,
+    layout: Option<[i32; 2]>,
+    hk: Vec<HkDto>,
+}
+
+impl CfgDto {
+    fn from_cfg(c: &Cfg) -> Self {
+        CfgDto {
+            mode: c.mode, ip: c.ip.clone(), port: c.port.clone(), pass: c.pass.clone(), side: c.side,
+            auto: c.auto, two: c.two,
+            remote: c.remote.split(';').filter_map(|m| { let n: Vec<i32> = m.split(',').filter_map(|x| x.trim().parse().ok()).collect(); (n.len() == 4).then(|| [n[0], n[1], n[2], n[3]]) }).collect(),
+            layout: c.layout.map(|(x, y)| [x, y]),
+            hk: c.hk.iter().map(|h| HkDto { mods: h.mods, vk: h.vk }).collect(),
+        }
+    }
+    fn to_cfg(&self) -> Cfg {
+        let mut hk = DEFAULT_HK;
+        for (i, h) in self.hk.iter().take(5).enumerate() {
+            if h.vk != 0 {
+                hk[i] = Hk { mods: h.mods & 7, vk: h.vk };
+            }
+        }
+        Cfg {
+            mode: self.mode.min(4), ip: self.ip.clone(), port: self.port.clone(), pass: self.pass.clone(),
+            side: self.side.min(3), auto: self.auto, two: self.two,
+            remote: self.remote.iter().take(16).filter(|m| m[2] > 0 && m[3] > 0).map(|m| format!("{},{},{},{}", m[0], m[1], m[2], m[3])).collect::<Vec<_>>().join(";"),
+            layout: self.layout.map(|l| (l[0], l[1])),
+            hk,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Init {
+    cfg: CfgDto,
+    defaults: Vec<HkDto>,
+    version: &'static str,
+    elevated: bool,
+    autostarted: bool,
+    running: bool,
+}
+
+#[tauri::command]
+fn init() -> Init {
+    let defaults = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, remote: String::new(), layout: None, hk: DEFAULT_HK };
+    let saved = Cfg::load();
+    Init {
+        cfg: CfgDto::from_cfg(saved.as_ref().unwrap_or(&defaults)),
+        defaults: DEFAULT_HK.iter().map(|h| HkDto { mods: h.mods, vk: h.vk }).collect(),
+        version: crate::updater::VERSION,
+        elevated: is_elevated(),
+        autostarted: saved.is_some() && std::env::args().any(|a| a == "--autostart"),
+        running: CHILD.lock().unwrap().is_some(),
+    }
+}
+
+/// Monitores deste PC (x, y, largura, altura), como o Windows os arruma.
+#[tauri::command]
+fn monitors() -> Vec<[i32; 4]> {
+    crate::engine::own_monitors()
+}
+
+#[tauri::command]
+fn save_cfg(cfg: CfgDto) {
+    cfg.to_cfg().save();
+}
+
+#[tauri::command]
+fn key_name(mods: u32, vk: u32) -> String {
+    hk_name(Hk { mods, vk })
+}
+
+#[tauri::command]
+fn key_code(code: String, solo: bool) -> Option<u32> {
+    code_to_vk(&code, solo)
+}
+
+#[tauri::command]
+fn start(cfg: CfgDto) -> Result<(), String> {
+    let c = cfg.to_cfg();
+    if c.mode == 2 && c.ip.trim().is_empty() {
+        return Err("Neste modo e preciso o IP do outro PC (rode ipconfig nele e use o IPv4).".into());
+    }
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            if c.hk[i] == c.hk[j] {
+                return Err(format!("{} esta em duas acoes. Mude um deles em Atalhos.", hk_name(c.hk[i])));
+            }
+        }
+    }
+    c.save();
+    stop_engine();
+    start_engine(c.mode, &c.ip, &c.port, &c.pass, c.side)
+}
+
+#[tauri::command]
+fn stop() {
+    stop_engine();
+}
+
+#[tauri::command]
+fn autostart(on: bool) -> Result<String, String> {
+    set_autostart(on)?;
+    Ok(if on { installed_exe().map(|p| p.display().to_string()).unwrap_or_default() } else { String::new() })
+}
+
+#[tauri::command]
+async fn check_update() -> Result<Option<String>, String> {
+    let r = tauri::async_runtime::spawn_blocking(crate::updater::check).await.map_err(|e| e.to_string())??;
+    let tag = r.as_ref().map(|r| r.tag.clone());
+    *RELEASE.lock().unwrap() = r;
+    Ok(tag)
+}
+
+#[tauri::command]
+async fn install_update() -> Result<(), String> {
+    let rel = RELEASE.lock().unwrap().clone().ok_or("procure a atualizacao primeiro")?;
+    let exe = tauri::async_runtime::spawn_blocking(move || crate::updater::install(&rel)).await.map_err(|e| e.to_string())??;
+    // a versao nova abre ja como administrador (herda deste processo)
+    stop_engine();
+    let _ = Command::new(exe).spawn();
+    std::process::exit(0);
+}
+
+#[tauri::command]
+fn quit() {
+    quit_app();
 }
 
 fn tray_icon_image() -> (Vec<u8>, u32, u32) {
-    // anel com um ponto no centro, na cor de destaque
+    // anel com um ponto no centro, no azul da interface
     let n = 32u32;
     let mut px = vec![0u8; (n * n * 4) as usize];
     for y in 0..n {
@@ -406,452 +523,68 @@ fn tray_icon_image() -> (Vec<u8>, u32, u32) {
             let d = (dx * dx + dy * dy).sqrt();
             if (11.0..=15.0).contains(&d) || d <= 4.5 {
                 let i = ((y * n + x) * 4) as usize;
-                px[i..i + 4].copy_from_slice(&[0x5b, 0x9c, 0xf5, 0xff]);
+                px[i..i + 4].copy_from_slice(&[0x8c, 0xa3, 0xcc, 0xff]);
             }
         }
     }
     (px, n, n)
 }
 
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
 pub fn run() {
     crate::updater::cleanup();
     crate::engine::show_cursor();
-    let (tx, rx) = unbounded_channel();
-    let _ = TX.set(tx);
-    *RX.lock().unwrap() = Some(rx);
-
     let hidden = std::env::args().any(|a| a == "--autostart") && config_path().exists();
-    let (rgba, w, h) = tray_icon_image();
-    let win = WindowBuilder::new()
-        .with_title("Horus-control")
-        .with_inner_size(LogicalSize::new(540.0, 780.0))
-        .with_resizable(false)
-        .with_visible(!hidden)
-        .with_window_icon(dioxus::desktop::tao::window::Icon::from_rgba(rgba, w, h).ok());
-    dioxus::LaunchBuilder::desktop()
-        .with_cfg(
-            Config::new()
-                .with_window(win)
-                .with_menu(None)
-                .with_disable_context_menu(true)
-                .with_close_behaviour(WindowCloseBehaviour::WindowHides), // X = continua na bandeja
-        )
-        .launch(app);
-}
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![init, monitors, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
+        .setup(move |app| {
+            let _ = APP.set(app.handle().clone());
+            tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+                .title("Horus-control")
+                .inner_size(1120.0, 760.0)
+                .min_inner_size(1000.0, 700.0)
+                .center()
+                .visible(!hidden)
+                .build()?;
 
-// ---------------------------------------------------------------- componentes
-
-fn app() -> Element {
-    let saved = use_hook(Cfg::load);
-    let start_cfg = saved.clone().unwrap_or(Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, hk: DEFAULT_HK });
-
-    let mut mode = use_signal(|| start_cfg.mode);
-    let mut ip = use_signal(|| start_cfg.ip.clone());
-    let mut port = use_signal(|| start_cfg.port.clone());
-    let mut pass = use_signal(|| start_cfg.pass.clone());
-    let mut side = use_signal(|| start_cfg.side);
-    let mut auto = use_signal(|| start_cfg.auto);
-    let mut two = use_signal(|| start_cfg.two);
-    let mut hk = use_signal(|| start_cfg.hk);
-
-    let mut tab = use_signal(|| 0usize);
-    let mut running = use_signal(|| false);
-    let mut st = use_signal(|| status("idle", "Parado", "Escolha o modo e clique em Iniciar."));
-    let mut log = use_signal(Vec::<String>::new);
-    let mut capture = use_signal(|| None::<usize>);
-    let mut hint = use_signal(String::new);
-    let mut show_pass = use_signal(|| false);
-    let elevated = use_hook(is_elevated);
-    let mut upd = use_signal(|| Upd::Idle);
-
-    let window = use_window();
-
-    // grava a configuracao sempre que algo muda
-    use_effect(move || {
-        Cfg { mode: mode(), ip: ip(), port: port(), pass: pass(), side: side(), auto: auto(), two: two(), hk: hk() }.save();
-    });
-
-    // bandeja: abrir, iniciar/parar, sair
-    let tray_menu = use_hook(|| {
-        let menu = Menu::new();
-        let open = MenuItem::with_id("open", "Abrir", true, None);
-        let quit = MenuItem::with_id("quit", "Sair (encerrar)", true, None);
-        let _ = menu.append_items(&[&open, &quit]);
-        let (rgba, w, h) = tray_icon_image();
-        init_tray_icon(menu, Icon::from_rgba(rgba, w, h).ok())
-    });
-    let _ = &tray_menu;
-    {
-        let window = window.clone();
-        use_tray_icon_event_handler(move |e| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                window.set_visible(true);
-                window.set_focus();
-            }
-        });
-    }
-    {
-        let window = window.clone();
-        use_tray_menu_event_handler(move |e| match e.id.0.as_str() {
-            "open" => {
-                window.set_visible(true);
-                window.set_focus();
-            }
-            _ => quit_app(),
-        });
-    }
-
-    let mut begin = move || {
-        if mode() == 2 && ip().trim().is_empty() {
-            st.set(status("err", "Falta o IP", "Neste modo e preciso o IP do outro PC (rode ipconfig nele e use o IPv4)."));
-            return;
-        }
-        let h = hk();
-        for i in 0..5 {
-            for j in (i + 1)..5 {
-                if h[i] == h[j] {
-                    st.set(status("err", "Atalhos repetidos", &format!("{} esta em duas acoes. Mude um deles na aba Atalhos.", hk_name(h[i]))));
-                    return;
-                }
-            }
-        }
-        Cfg { mode: mode(), ip: ip(), port: port(), pass: pass(), side: side(), auto: auto(), two: two(), hk: h }.save();
-        match start_engine(mode(), &ip(), &port(), &pass(), side()) {
-            Ok(()) => {
-                running.set(true);
-                let (t, d) = match mode() {
-                    3 => ("Escolha o mouse 2", "Aperte o botao do meio no mouse que sera o mouse 2."),
-                    1 => ("Aguardando", "O outro PC ainda nao conectou."),
-                    0 | 4 if ip().trim().is_empty() => ("Aguardando", "O outro PC ainda nao conectou."),
-                    _ => ("Conectando", "Procurando o outro PC..."),
-                };
-                st.set(status("wait", t, d));
-                log.write().push("[ui] iniciado".into());
-                if pass().is_empty() && mode() != 3 {
-                    log.write().push("[ui] sem senha: so PCs da rede local conseguem conectar.".into());
-                }
-            }
-            Err(e) => st.set(status("err", "Nao iniciou", &e)),
-        }
-    };
-
-    // tudo o que o motor imprime chega aqui
-    use_hook(|| {
-        if saved.is_some() && std::env::args().any(|a| a == "--autostart") {
-            begin();
-        }
-    });
-    use_future(move || async move {
-        let Some(mut rx) = RX.lock().unwrap().take() else { return };
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                Ev::Died => {
-                    crate::engine::show_cursor(); // se o motor caiu com o cursor escondido
-                    stop_engine();
-                    running.set(false);
-                    st.set(status("err", "O motor parou", "O programa de fundo fechou sozinho. Veja o registro abaixo."));
-                }
-                Ev::Line(line) => {
-                    {
-                        let mut l = log.write();
-                        l.push(line.clone());
-                        let n = l.len();
-                        if n > 300 {
-                            l.drain(0..n - 300);
-                        }
+            // bandeja: clique abre; menu com abrir e sair
+            use tauri::menu::{Menu, MenuItem};
+            use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+            let open = MenuItem::with_id(app, "open", "Abrir", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Sair (encerrar)", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let (rgba, w, h) = tray_icon_image();
+            TrayIconBuilder::with_id("main")
+                .icon(tauri::image::Image::new_owned(rgba, w, h))
+                .tooltip("Horus-control")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, e| match e.id().as_ref() {
+                    "open" => show_main(app),
+                    _ => quit_app(),
+                })
+                .on_tray_icon_event(|tray, e| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                        show_main(tray.app_handle());
                     }
-                    let cur = st.peek().kind;
-                    if let Some(motivo) = line.strip_prefix("[erro] ") {
-                        st.set(status("err", "Falha", motivo));
-                    } else if line.contains("pareado") {
-                        st.set(status("ok", "Conectado", "Pareado com o outro PC."));
-                    } else if let Some(r) = line.strip_prefix("[aviso] Conectado, mas") {
-                        st.set(status("wait", "Conectado com ressalva", &format!("Conectado, mas{r}")));
-                    } else if line.contains("controlando o OUTRO PC") {
-                        let volta = line.split("Volte com: ").nth(1).unwrap_or("Ctrl+Alt+End");
-                        st.set(status("ctl", "Controlando o outro PC", &format!("Para voltar: {volta}")));
-                    } else if line.contains("controle de volta") || line.contains("controle devolvido") {
-                        st.set(status("ok", "Conectado", "O controle esta neste PC."));
-                    } else if line.contains("desconectado") {
-                        if cur != "err" {
-                            st.set(status("wait", "Conexao perdida", "Tentando de novo..."));
-                        }
-                    } else if line.contains("aguardando conexao") {
-                        st.set(status("wait", "Aguardando", "O outro PC ainda nao conectou."));
-                    } else if line.contains("Mouse 2 definido") {
-                        st.set(status("ok", "Mouse 2 ativo", "O cursor vermelho na tela e o segundo mouse."));
-                    }
-                }
+                })
+                .build(app)?;
+            Ok(())
+        })
+        // X = continua na bandeja; o botao Sair encerra de vez
+        .on_window_event(|w, e| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                api.prevent_close();
+                let _ = w.hide();
             }
-        }
-    });
-
-    // rola o registro para o fim
-    use_effect(move || {
-        let _ = log.read().len();
-        dioxus::document::eval("var e=document.getElementById('log'); if(e){e.scrollTop=e.scrollHeight}");
-    });
-
-    let kind = st().kind;
-    let mode_i = mode();
-    let net = mode_i != 3;
-    let ip_needed = mode_i == 2;
-
-    rsx! {
-        style { "{CSS}" }
-        main {
-            header {
-                h1 { "Horus-control" }
-                nav {
-                    button { class: "tab quit", title: "Encerra o programa e o motor", onclick: move |_| quit_app(), "Sair" }
-                    button { class: if tab() == 0 { "tab on" } else { "tab" }, onclick: move |_| tab.set(0), "Conexao" }
-                    button { class: if tab() == 1 { "tab on" } else { "tab" }, onclick: move |_| tab.set(1), "Atalhos" }
-                }
-            }
-
-            section { class: "status {kind}",
-                div { class: "icon", {status_icon(kind)} }
-                div { class: "text",
-                    strong { "{st().title}" }
-                    span { "{st().detail}" }
-                }
-                button {
-                    class: if running() { "go stop" } else { "go" },
-                    onclick: move |_| {
-                        if running() {
-                            stop_engine();
-                            running.set(false);
-                            st.set(status("idle", "Parado", "Escolha o modo e clique em Iniciar."));
-                            log.write().push("[ui] parado".into());
-                        } else {
-                            begin();
-                        }
-                    },
-                    if running() { "Parar" } else { "Iniciar" }
-                }
-            }
-
-            if tab() == 0 {
-                section { class: "panel",
-                    label { class: "field",
-                        span { "Modo" }
-                        select {
-                            disabled: running(),
-                            onchange: move |e| mode.set(e.value().parse().unwrap_or(0)),
-                            for (i, (name, _)) in MODES.iter().enumerate() {
-                                option { value: "{i}", selected: mode_i == i, "{name}" }
-                            }
-                        }
-                    }
-                    p { class: "help", "{MODES[mode_i].1}" }
-
-                    if net {
-                        div { class: "row",
-                            label { class: "field grow",
-                                span { if ip_needed { "IP do outro PC" } else { "IP do outro PC (opcional)" } }
-                                input {
-                                    disabled: running() || mode_i == 1,
-                                    placeholder: if mode_i == 1 { "nao usado neste modo" } else { "ex.: 192.168.0.12" },
-                                    value: "{ip}",
-                                    oninput: move |e| ip.set(e.value()),
-                                }
-                            }
-                            label { class: "field narrow",
-                                span { "Porta" }
-                                input { disabled: running(), value: "{port}", inputmode: "numeric", oninput: move |e| port.set(e.value().chars().filter(|c| c.is_ascii_digit()).take(5).collect()) }
-                            }
-                        }
-                        label { class: "field",
-                            span { "Senha (opcional, igual nos dois PCs)" }
-                            div { class: "pw",
-                                input {
-                                    disabled: running(),
-                                    r#type: if show_pass() { "text" } else { "password" },
-                                    value: "{pass}",
-                                    oninput: move |e| pass.set(e.value()),
-                                }
-                                button { class: "ghost", onclick: move |_| show_pass.set(!show_pass()), if show_pass() { "Ocultar" } else { "Mostrar" } }
-                            }
-                        }
-                    }
-
-                    if mode_i == 0 {
-                        div { class: "field",
-                            span { "Onde fica o outro PC" }
-                            div { class: "layout",
-                                for (s, name, area) in [(2u8, "Em cima", "t"), (0, "Esquerda", "l"), (1, "Direita", "r"), (3, "Embaixo", "b")] {
-                                    button {
-                                        key: "{s}",
-                                        class: if side() == s { "cell on" } else { "cell" },
-                                        style: "grid-area: {area}",
-                                        disabled: running(),
-                                        onclick: move |_| side.set(s),
-                                        "{name}"
-                                    }
-                                }
-                                div { class: "me", style: "grid-area: c", "Este PC" }
-                            }
-                        }
-                        label { class: "check",
-                            input {
-                                r#type: "checkbox",
-                                disabled: running(),
-                                checked: two(),
-                                onchange: move |e| two.set(e.checked()),
-                            }
-                            span { "Dois cursores: o mouse que vem do outro PC aparece aqui como um cursor vermelho, e o mouse deste PC continua livre" }
-                        }
-                    }
-
-                    label { class: "check",
-                        input {
-                            r#type: "checkbox",
-                            checked: auto(),
-                            onchange: move |e| {
-                                let on = e.checked();
-                                match set_autostart(on) {
-                                    Ok(()) => {
-                                        auto.set(on);
-                                        if on {
-                                            if let Some(p) = installed_exe() {
-                                                log.write().push(format!("[ui] inicia com o Windows a partir de {}", p.display()));
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        auto.set(!on);
-                                        st.set(status("err", "Iniciar com o Windows falhou", &e));
-                                    }
-                                }
-                            },
-                        }
-                        span { "Iniciar junto com o Windows" }
-                    }
-                }
-            } else {
-                section { class: "panel",
-                    p { class: "help top", "Clique no botao da acao e aperte a tecla. Esc cancela. Vale ao Parar e Iniciar de novo." }
-                    for (i, (name, note)) in HK_ROWS.iter().enumerate() {
-                        div { class: "hk", key: "{i}",
-                            div { class: "hkname",
-                                strong { "{name}" }
-                                if !note.is_empty() { span { "{note}" } }
-                            }
-                            button {
-                                class: if capture() == Some(i) { "keybtn listening" } else { "keybtn" },
-                                onclick: move |_| {
-                                    hint.set(String::new());
-                                    capture.set(Some(i));
-                                },
-                                onblur: move |_| if capture() == Some(i) { capture.set(None) },
-                                onkeydown: move |e| {
-                                    if capture() != Some(i) {
-                                        return;
-                                    }
-                                    e.prevent_default();
-                                    let code = e.code().to_string();
-                                    if code == "Escape" {
-                                        capture.set(None);
-                                        return;
-                                    }
-                                    let m = e.modifiers();
-                                    let mods = (m.shift() as u32) | ((m.ctrl() as u32) << 1) | ((m.alt() as u32) << 2);
-                                    let Some(vk) = code_to_vk(&code, i == 4) else { return };
-                                    let solo = vk >= 0xA0 && vk <= 0xA5;
-                                    if i != 4 && mods == 0 {
-                                        hint.set("Use Ctrl ou Alt junto, senao a tecla deixa de funcionar na digitacao.".into());
-                                        return;
-                                    }
-                                    let mods = if i == 4 || solo { 0 } else { mods };
-                                    hk.write()[i] = Hk { mods, vk };
-                                    hint.set(String::new());
-                                    capture.set(None);
-                                },
-                                if capture() == Some(i) { "Aperte a tecla..." } else { "{hk_name(hk()[i])}" }
-                            }
-                        }
-                    }
-                    if !hint().is_empty() { p { class: "warn", "{hint}" } }
-                    div { class: "actions",
-                        button { class: "ghost", onclick: move |_| { hk.set(DEFAULT_HK); hint.set(String::new()); }, "Restaurar padrao" }
-                    }
-                    p { class: "help", "Ctrl+Alt+End sempre devolve o controle ao PC de origem, mesmo com outro atalho configurado." }
-                }
-            }
-
-            if !elevated {
-                p { class: "warn", "Sem administrador: janelas de administrador (como o Gerenciador de Tarefas) nao serao controladas. Feche e abra de novo aceitando o aviso do Windows." }
-            }
-
-            section { class: "update",
-                span { class: "ver", "Versao {crate::updater::VERSION}" }
-                span { class: "updmsg",
-                    match upd() {
-                        Upd::Idle => String::new(),
-                        Upd::Busy(t) => t.to_string(),
-                        Upd::Latest => "Esta e a versao mais recente.".to_string(),
-                        Upd::Available(r) => format!("Nova versao {} disponivel.", r.tag),
-                        Upd::Error(e) => format!("Falhou: {e}"),
-                    }
-                }
-                button {
-                    class: if matches!(upd(), Upd::Available(_)) { "go small" } else { "ghost small" },
-                    disabled: matches!(upd(), Upd::Busy(_)),
-                    onclick: move |_| {
-                        let cur = upd();
-                        spawn(async move {
-                            if let Upd::Available(rel) = cur {
-                                upd.set(Upd::Busy("Baixando e conferindo o arquivo..."));
-                                let (tx, rx) = tokio::sync::oneshot::channel();
-                                std::thread::spawn(move || { let _ = tx.send(crate::updater::install(&rel)); });
-                                match rx.await {
-                                    Ok(Ok(exe)) => {
-                                        // a versao nova abre ja como administrador (herda deste processo)
-                                        stop_engine();
-                                        let _ = Command::new(exe).spawn();
-                                        std::process::exit(0);
-                                    }
-                                    Ok(Err(e)) => upd.set(Upd::Error(e)),
-                                    Err(_) => upd.set(Upd::Error("interrompido".into())),
-                                }
-                            } else {
-                                upd.set(Upd::Busy("Procurando..."));
-                                let (tx, rx) = tokio::sync::oneshot::channel();
-                                std::thread::spawn(move || { let _ = tx.send(crate::updater::check()); });
-                                match rx.await {
-                                    Ok(Ok(Some(r))) => upd.set(Upd::Available(r)),
-                                    Ok(Ok(None)) => upd.set(Upd::Latest),
-                                    Ok(Err(e)) => upd.set(Upd::Error(e)),
-                                    Err(_) => upd.set(Upd::Error("interrompido".into())),
-                                }
-                            }
-                        });
-                    },
-                    if matches!(upd(), Upd::Available(_)) { "Atualizar agora" } else { "Procurar atualizacao" }
-                }
-            }
-
-            section { class: "logbox",
-                div { class: "loghead",
-                    span { "Registro" }
-                    button { class: "ghost small", onclick: move |_| log.write().clear(), "Limpar" }
-                }
-                pre { id: "log",
-                    for (i, l) in log().iter().enumerate() {
-                        div { key: "{i}", class: if l.starts_with("[erro]") { "l err" } else if l.starts_with("[aviso]") { "l warn" } else { "l" }, "{l}" }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn status_icon(kind: &str) -> Element {
-    match kind {
-        "ok" => rsx! { svg { view_box: "0 0 24 24", path { d: "M5 12.5l4.5 4.5L19 7.5", fill: "none", stroke: "currentColor", stroke_width: "2.4", stroke_linecap: "round", stroke_linejoin: "round" } } },
-        "err" => rsx! { svg { view_box: "0 0 24 24", path { d: "M6 6l12 12M18 6L6 18", fill: "none", stroke: "currentColor", stroke_width: "2.4", stroke_linecap: "round" } } },
-        "ctl" => rsx! { svg { view_box: "0 0 24 24", path { d: "M5 12h13M13 6l6 6-6 6", fill: "none", stroke: "currentColor", stroke_width: "2.2", stroke_linecap: "round", stroke_linejoin: "round" } } },
-        "wait" => rsx! { svg { view_box: "0 0 24 24", circle { cx: "6", cy: "12", r: "2", fill: "currentColor" } circle { cx: "12", cy: "12", r: "2", fill: "currentColor" } circle { cx: "18", cy: "12", r: "2", fill: "currentColor" } } },
-        _ => rsx! { svg { view_box: "0 0 24 24", path { d: "M8 6v12M16 6v12", fill: "none", stroke: "currentColor", stroke_width: "2.6", stroke_linecap: "round" } } },
-    }
+        })
+        .run(tauri::generate_context!())
+        .expect("falha ao abrir a interface");
 }

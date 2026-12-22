@@ -1,7 +1,7 @@
 # Horus-control
 
 KVM por software para Windows, escrito em Rust: um teclado e um mouse controlando
-dois PCs pela rede, indo e voltando pela borda da tela (no estilo do Input Director).
+dois PCs pela rede, indo e voltando pelas bordas dos monitores (no estilo do Input Director).
 Também tem um modo de **segundo mouse**: um mouse de outro PC (ou um segundo mouse
 local) vira um cursor independente no mesmo monitor, via toque sintético.
 
@@ -10,9 +10,10 @@ local) vira um cursor independente no mesmo monitor, via toque sintético.
 
 ## Recursos
 
-- Vai e volta pela borda da tela, com a posição do cursor preservada entre resoluções diferentes
+- Arrumação dos monitores dos dois PCs num canvas, como a tela de Vídeo do Windows: o cursor passa
+  exatamente onde as bordas se encostam, com qualquer número de monitores e resoluções diferentes
 - Teclado e mouse (botões, rolagem vertical e horizontal)
-- Área de transferência (texto) sincronizada
+- Área de transferência sincronizada (texto, imagens e arquivos)
 - Conexão criptografada (ChaCha20-Poly1305), chave da sessão nova a cada conexão
 - Senha opcional (sem senha, só aceita PCs da rede local)
 - **2 cursores na mesma tela**: modo "2 mouses neste PC", ou um mouse vindo de outro PC
@@ -24,8 +25,17 @@ local) vira um cursor independente no mesmo monitor, via toque sintético.
 
 Abra o `horus-control.exe` sem argumentos (duplo clique). É um único executável: sem
 argumentos mostra a janela; com argumentos roda como motor de linha de comando.
-Escolha o modo, a porta, uma senha (a mesma nos dois PCs) e clique no lado onde o
-outro PC fica. Um PC deixa o campo IP vazio (aguarda), o outro informa o IP do primeiro.
+Escolha o modo, a porta e uma senha (a mesma nos dois PCs). Um PC deixa o campo IP vazio
+(aguarda), o outro informa o IP do primeiro. A interface é feita em Tauri (HTML/CSS/JS em `ui/`).
+
+### Monitores
+
+No quadro **Monitores**, os monitores deste PC aparecem em bege e os do outro PC em azul. Ao
+conectar, o outro PC manda a lista real de monitores dele; antes disso dá para adicionar ou tirar
+monitores à mão. Arraste o bloco azul para onde o outro PC fica na sua mesa: ele encaixa encostado
+nos seus monitores, e a linha clara mostra por onde o cursor passa. A arrumação vale na hora (mesmo
+com o programa rodando) e é enviada ao outro PC, espelhada. Saindo pela ponta do conjunto, o cursor
+dá a volta e entra pela outra ponta.
 
 ## Uso pela linha de comando
 
