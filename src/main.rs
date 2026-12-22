@@ -1,3 +1,4 @@
+// Horus-control - feito por Brendo/Pocoyo (github.com/brendoribeiron-ctrl/horus-control). Licenca MIT.
 // Horus-control: um unico executavel.
 //   sem argumentos  -> abre a interface (Tauri + bandeja; janela nativa se faltar o WebView2)
 //   com argumentos  -> roda como motor (linha de comando); a interface tambem

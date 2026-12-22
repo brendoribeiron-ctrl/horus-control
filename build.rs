@@ -1,3 +1,4 @@
+// Horus-control - feito por Brendo/Pocoyo (github.com/brendoribeiron-ctrl/horus-control). Licenca MIT.
 // O tauri-build coloca no exe o icone, as informacoes de versao (Propriedades > Detalhes)
 // e o manifesto, e embute a interface (pasta ui/).
 fn main() {

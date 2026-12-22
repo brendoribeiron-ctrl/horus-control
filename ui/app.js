@@ -1,4 +1,4 @@
-// Tela do Horus-control. Conversa com o lado Rust (src/ui.rs) por invoke() e eventos.
+// Tela do Horus-control - feito por Brendo/Pocoyo. Conversa com o lado Rust (src/ui.rs) por invoke() e eventos.
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
@@ -14,6 +14,7 @@ const MODES = [
 const HK_ROWS = ["Voltar ao PC de origem", "Alternar entre os PCs", "Sair do programa", "Ligar/desligar envio (enviar mouse 2)", "Segurar: mexer o cursor do outro"];
 
 let cfg, defaults, version = "", running = false, startedAt = 0, capture = null, upd = "idle";
+let myIp = null;      // IP deste PC na rede
 let own = [];            // monitores deste PC: [x, y, w, h]
 let fromNet = false;     // a lista do outro PC veio pela conexao
 let st = { kind: "idle", title: "Parado", detail: "Escolha o modo e clique em Iniciar." };
@@ -210,7 +211,7 @@ async function render() {
   $("port").disabled = running || !net;
   $("pass").disabled = running || !net;
   $("ip-label").textContent = m === 2 ? "IP do outro PC" : m === 1 || !net ? "IP do outro PC (nao usado)" : "IP do outro PC (opcional)";
-  $("conn-note").textContent = !net ? "Este modo nao usa rede." : m === 2 ? "Rode ipconfig no outro PC e use o IPv4." : "Um PC sem IP espera; o outro usa o IP dele.";
+  $("conn-note").textContent = !net ? "Este modo nao usa rede." : m === 2 ? "Use o IP que aparece no topo da tela do outro PC." : "Um PC sem IP espera; o outro usa o IP dele (no topo da tela).";
 
   $("c-mon").classList.toggle("off", m !== 0);
   $("mon-add").disabled = fromNet;
@@ -365,6 +366,16 @@ async function update() {
   btn.disabled = false;
 }
 
+// ---------- IP deste PC
+async function refreshIp() {
+  try {
+    const r = await invoke("local_ip");
+    myIp = r.main;
+    $("t-ipv").textContent = myIp || "sem rede";
+    $("t-ip").title = (r.all.length > 1 ? "Todos: " + r.all.join(", ") + "\n" : "") + "Clique para copiar";
+  } catch (e) {}
+}
+
 // ---------- ligacoes
 function bind() {
   $("ip").oninput = (e) => { cfg.ip = e.target.value; save(); };
@@ -405,6 +416,13 @@ function bind() {
   $("log-clear").onclick = () => ($("log").innerHTML = "");
   $("quit").onclick = () => invoke("quit");
   $("upd").onclick = update;
+  $("t-ip").onclick = async () => {
+    if (!myIp) return;
+    try { await navigator.clipboard.writeText(myIp); } catch (e) { return; }
+    const b = $("t-ipv");
+    b.textContent = "copiado";
+    setTimeout(() => (b.textContent = myIp), 1200);
+  };
   document.addEventListener("contextmenu", (e) => e.preventDefault());
   window.addEventListener("resize", () => drawMonitors());
 }
@@ -432,6 +450,8 @@ setInterval(async () => {
   running = init.running;
   own = await invoke("monitors");
   $("t-admin").textContent = init.elevated ? "Sim" : "Nao";
+  refreshIp();
+  setInterval(refreshIp, 15000); // trocou de rede (Wi-Fi, cabo): atualiza
   $("t-sub").textContent = "v" + version;
   $("upd-text").textContent = "v" + version;
   $("admin-warn").hidden = init.elevated;

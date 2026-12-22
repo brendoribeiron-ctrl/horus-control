@@ -1,3 +1,4 @@
+// Horus-control - feito por Brendo/Pocoyo (github.com/brendoribeiron-ctrl/horus-control). Licenca MIT.
 // Horus-control GUI: janela de configuracao + icone na bandeja.
 // Ela abre o motor (este mesmo exe, com argumentos) escondido e mostra o que ele diz.
 

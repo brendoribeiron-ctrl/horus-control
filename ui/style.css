@@ -1,3 +1,4 @@
+/* Horus-control - feito por Brendo/Pocoyo */
 :root {
   --page: #1e1e20;
   --board: #111113;
@@ -43,13 +44,15 @@ button:disabled { cursor: default; }
 .top {
   display: flex;
   align-items: center;
-  gap: 30px;
+  gap: 20px;
   height: 58px;
   flex: none;
   padding: 0 6px;
 }
-.logo { display: grid; grid-template-columns: repeat(3, 4px); gap: 3px; padding-right: 22px; border-right: 1px solid var(--line); }
-.logo i { width: 4px; height: 4px; background: var(--text); }
+.brand { display: flex; align-items: center; gap: 10px; padding-right: 18px; white-space: nowrap; border-right: 1px solid var(--line); }
+.brand img { display: block; }
+.brand b { display: block; font-weight: 400; font-size: 11px; text-transform: uppercase; }
+.brand small { display: block; color: var(--dim); font-size: 9.5px; }
 .tick small, .who small { display: block; color: var(--dim); font-size: 9.5px; text-transform: uppercase; }
 .tick b { font-weight: 400; font-size: 11px; text-transform: uppercase; }
 .sep { width: 1px; height: 22px; background: var(--line); }
@@ -188,3 +191,10 @@ input::placeholder { color: #55554f; }
 .mon-off { display: none; position: absolute; inset: 52px 18px 18px; place-items: center; color: var(--dim); text-transform: uppercase; font-size: 11px; background: rgba(17,17,19,.72); }
 .mon.off .mon-off { display: grid; }
 .mon.off #canvas { opacity: .25; }
+
+/* IP deste PC (clique copia) */
+.tick.ip { background: none; border: 0; padding: 0; text-align: left; color: var(--text); font: inherit; cursor: pointer; }
+.tick.ip b { color: var(--blue-hi); text-transform: none; }
+.tick.ip:hover b { text-decoration: underline; }
+.top > * { flex: none; white-space: nowrap; }
+.top > .grow { flex: 1; }

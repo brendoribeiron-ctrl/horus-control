@@ -16,8 +16,8 @@
   "bundle": {
     "active": false,
     "icon": ["assets/horus.ico"],
-    "publisher": "Horus-control (codigo aberto)",
-    "copyright": "Licenca MIT - github.com/brendoribeiron-ctrl/horus-control",
+    "publisher": "Brendo/Pocoyo",
+    "copyright": "(c) 2026 Brendo/Pocoyo - Licenca MIT - github.com/brendoribeiron-ctrl/horus-control",
     "shortDescription": "Horus-control - teclado, mouse e area de transferencia entre PCs"
   }
 }

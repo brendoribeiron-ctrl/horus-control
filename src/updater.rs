@@ -1,3 +1,4 @@
+// Horus-control - feito por Brendo/Pocoyo (github.com/brendoribeiron-ctrl/horus-control). Licenca MIT.
 // Atualizacao pelo GitHub: le o release mais recente, baixa o exe, confere o SHA256 publicado
 // nas notas do release e troca o executavel atual pelo novo.
 

@@ -1,3 +1,4 @@
+// Horus-control - feito por Brendo/Pocoyo (github.com/brendoribeiron-ctrl/horus-control). Licenca MIT.
 // Camada de rede do Horus-control: TCP + ChaCha20-Poly1305.
 //
 // Handshake: cada ponta manda 16 bytes aleatorios; a chave da sessao e

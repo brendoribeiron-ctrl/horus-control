@@ -1,5 +1,7 @@
 # Horus-control
 
+Feito por **Brendo/Pocoyo**.
+
 KVM por software para Windows, escrito em Rust: um teclado e um mouse controlando
 dois PCs pela rede, indo e voltando pelas bordas dos monitores (no estilo do Input Director).
 Também tem um modo de **segundo mouse**: um mouse de outro PC (ou um segundo mouse
@@ -134,4 +136,4 @@ deteccao automatica; veja [SIGNING.md](SIGNING.md) para conferir o arquivo e o p
 
 ## Licenca
 
-MIT. Veja [LICENSE](LICENSE).
+MIT, (c) 2026 Brendo/Pocoyo. Veja [LICENSE](LICENSE).

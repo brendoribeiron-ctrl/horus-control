@@ -1,3 +1,4 @@
+// Horus-control - feito por Brendo/Pocoyo (github.com/brendoribeiron-ctrl/horus-control). Licenca MIT.
 // Interface do Horus-control (Tauri: a tela fica em ui/, em HTML/CSS/JS). Ela nao mexe em
 // mouse nem teclado: abre este mesmo executavel como motor (engine.rs), escondido, e mostra o que ele diz.
 
@@ -456,6 +457,32 @@ fn init() -> Init {
 }
 
 /// Monitores deste PC (x, y, largura, altura), como o Windows os arruma.
+/// IP deste PC na rede local (o que o outro PC usa para conectar). Abrir um socket UDP para um
+/// endereco de teste so consulta a tabela de rotas do Windows: nenhum pacote sai do PC.
+#[derive(Serialize)]
+struct LocalIp {
+    main: Option<String>,
+    all: Vec<String>,
+}
+
+#[tauri::command]
+fn local_ip() -> LocalIp {
+    let main = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| { s.connect("192.0.2.1:9")?; s.local_addr() })
+        .ok()
+        .map(|a| a.ip())
+        .filter(|ip| ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified())
+        .map(|ip| ip.to_string());
+    let mut all: Vec<String> = std::env::var("COMPUTERNAME")
+        .ok()
+        .and_then(|h| std::net::ToSocketAddrs::to_socket_addrs(&(h.as_str(), 0)).ok())
+        .map(|it| it.map(|a| a.ip()).filter(|ip| ip.is_ipv4() && !ip.is_loopback()).map(|ip| ip.to_string()).collect())
+        .unwrap_or_default();
+    all.sort();
+    all.dedup();
+    LocalIp { main: main.or_else(|| all.first().cloned()), all }
+}
+
 #[tauri::command]
 fn monitors() -> Vec<[i32; 4]> {
     crate::engine::own_monitors()
@@ -558,7 +585,7 @@ pub fn run() {
     crate::engine::show_cursor();
     let hidden = std::env::args().any(|a| a == "--autostart") && config_path().exists();
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![init, monitors, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
+        .invoke_handler(tauri::generate_handler![init, local_ip, monitors, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
             tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
