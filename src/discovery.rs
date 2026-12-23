@@ -59,17 +59,23 @@ pub fn peers() -> Vec<Peer> {
     let mine = local_ipv4s();
     let mut v: Vec<Peer> = map
         .values_mut()
-        .map(|s| {
+        .filter_map(|s| {
             s.ips.retain(|(_, t)| t.elapsed() < FORGET);
             let mut p = s.peer.clone();
-            if let Some((ip, _)) = s.ips.iter().max_by_key(|(ip, _)| score(*ip, &mine)) {
-                p.ip = ip.to_string();
-            }
-            p
+            // so os IPs da faixa escolhida; no empate vale sempre o mesmo (senao o IP ficaria trocando)
+            let (ip, _) = s.ips.iter().filter(|(ip, _)| crate::range::allows(*ip)).max_by_key(|(ip, _)| (score(*ip, &mine), std::cmp::Reverse(*ip)))?;
+            p.ip = ip.to_string();
+            Some(p)
         })
         .collect();
     v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.ip.cmp(&b.ip)));
     v
+}
+
+/// Quantos PCs apareceram so em outras faixas (estao escondidos pela faixa escolhida).
+pub fn outside() -> usize {
+    let g = PEERS.lock().unwrap();
+    g.as_ref().map_or(0, |m| m.values().filter(|s| s.at.elapsed() < FORGET && !s.ips.iter().any(|(ip, t)| t.elapsed() < FORGET && crate::range::allows(*ip))).count())
 }
 
 /// false se a porta dos anuncios esta ocupada (outro programa, ou outra janela do Horus aberta).
@@ -91,26 +97,41 @@ fn clean(s: &str, max: usize) -> String {
 }
 
 fn announce(info: fn() -> (String, &'static str)) {
-    let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else { return };
-    let _ = sock.set_broadcast(true);
     let name = computer_name();
     loop {
         let (port, state) = info();
         let msg = format!("{MAGIC}\t{:x}\t{name}\t{port}\t{state}\t{}", my_id(), env!("CARGO_PKG_VERSION"));
-        for dest in targets() {
-            let _ = sock.send_to(msg.as_bytes(), dest);
+        if crate::range::current().is_some() {
+            // faixa escolhida: anuncia so pelas placas que estao nela
+            for ip in local_ipv4s().into_iter().filter(|ip| crate::range::allows(*ip)) {
+                shout(ip, &[Ipv4Addr::BROADCAST, subnet_broadcast(ip)], &msg);
+            }
+        } else {
+            shout(Ipv4Addr::UNSPECIFIED, &targets(), &msg);
         }
         std::thread::sleep(EVERY);
     }
 }
 
+fn shout(from: Ipv4Addr, to: &[Ipv4Addr], msg: &str) {
+    let Ok(sock) = UdpSocket::bind((from, 0)) else { return };
+    let _ = sock.set_broadcast(true);
+    for ip in to {
+        let _ = sock.send_to(msg.as_bytes(), (*ip, PORT));
+    }
+}
+
+/// Broadcast da rede desta placa (a maioria das redes de casa e /24).
+fn subnet_broadcast(ip: Ipv4Addr) -> Ipv4Addr {
+    let o = ip.octets();
+    Ipv4Addr::new(o[0], o[1], o[2], 255)
+}
+
 /// Para onde mandar: o broadcast geral e o da rede de cada placa (o geral as vezes so sai por uma).
-fn targets() -> Vec<SocketAddr> {
-    let mut v: Vec<SocketAddr> = vec![(Ipv4Addr::BROADCAST, PORT).into()];
+fn targets() -> Vec<Ipv4Addr> {
+    let mut v = vec![Ipv4Addr::BROADCAST];
     for ip in local_ipv4s() {
-        let o = ip.octets();
-        let b = Ipv4Addr::new(o[0], o[1], o[2], 255); // a maioria das redes de casa e /24
-        let a: SocketAddr = (b, PORT).into();
+        let a = subnet_broadcast(ip);
         if !v.contains(&a) {
             v.push(a);
         }

@@ -44,7 +44,7 @@ button:disabled { cursor: default; }
 .top {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
   height: 58px;
   flex: none;
   padding: 0 6px;
@@ -251,3 +251,15 @@ input::placeholder { color: #55554f; }
 .size small { color: var(--dim); font-size: 11.5px; text-transform: uppercase; }
 .size input[type=range] { flex: 1; padding: 0; border: 0; accent-color: var(--blue-hi); }
 .size b { font-weight: 400; width: 48px; text-align: right; }
+
+/* faixa de rede */
+.net { display: flex; align-items: center; gap: 12px; margin-top: auto; }
+.net small { color: var(--dim); font-size: 10.5px; text-transform: uppercase; }
+.net select { flex: 1; min-width: 0; font: inherit; font-size: 12px; color: var(--text); background: var(--card); border: 1px solid var(--line); padding: 3px 4px; }
+.net select:disabled { color: var(--dim); }
+input#net-own { flex: 1; min-width: 0; font-size: 12px; padding: 4px 0; }
+/* status comprido no topo encurta com ... em vez de empurrar o botao Sair */
+.top > .who { flex: 0 1 auto; min-width: 0; }
+.who .dot { flex: none; }
+.who > div { min-width: 0; }
+.who b { display: block; overflow: hidden; text-overflow: ellipsis; }

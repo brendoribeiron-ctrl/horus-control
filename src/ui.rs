@@ -68,7 +68,7 @@ fn stop_engine() {
     crate::engine::show_cursor();
 }
 
-fn start_engine(mode: usize, ip: &str, port: &str, pass: &str, side: u8) -> Result<(), String> {
+fn start_engine(mode: usize, ip: &str, port: &str, pass: &str, side: u8, net: &str) -> Result<(), String> {
     let port = if port.trim().is_empty() { "7777" } else { port.trim() }.to_string();
     let ip = ip.trim().to_string();
     let side = ["left", "right", "top", "bottom"][side as usize % 4];
@@ -84,7 +84,7 @@ fn start_engine(mode: usize, ip: &str, port: &str, pass: &str, side: u8) -> Resu
     }
     let exe = std::env::current_exe().map_err(|e| format!("Nao achei o proprio executavel: {e}"))?;
     let mut cmd = Command::new(exe);
-    cmd.args(&args).env("HORUS_PASSWORD", pass).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    cmd.args(&args).env("HORUS_PASSWORD", pass).env("HORUS_NET", net).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000).env("HORUS_UI", "1"); // CREATE_NO_WINDOW
     #[cfg(target_os = "linux")]
@@ -157,6 +157,7 @@ struct Cfg {
     direct: bool, // clique simultaneo do 2o cursor nas janelas em que funciona
     remote: String,              // monitores do outro PC: x,y,w,h;...
     layout: Option<(i32, i32)>,  // origem da tela do outro PC nas coordenadas daqui
+    net: String,                 // faixa de rede (vazio = todas)
     rev: u32,                    // sobe a cada arrumacao feita pelo usuario
     hk: [Hk; 5],
 }
@@ -164,7 +165,7 @@ struct Cfg {
 impl Cfg {
     fn load() -> Option<Cfg> {
         let txt = std::fs::read_to_string(config_path()).ok()?;
-        let mut c = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, hk: DEFAULT_HK };
+        let mut c = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, net: String::new(), hk: DEFAULT_HK };
         for line in txt.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
@@ -176,6 +177,7 @@ impl Cfg {
                 "auto" => c.auto = v == "1",
                 "two_cursors" => c.two = v != "0",
                 "direct_click" => c.direct = v != "0",
+                "net" => c.net = v.into(),
                 "remote_mons" => c.remote = v.into(),
                 "layout_rev" => c.rev = v.parse().unwrap_or(0),
                 "layout" => {
@@ -207,6 +209,7 @@ impl Cfg {
             "mode={}\nip={}\nport={}\npass={}\nside={}\nauto={}\ntwo_cursors={}\ndirect_click={}\n",
             self.mode, self.ip, self.port, self.pass, self.side, self.auto as u8, self.two as u8, self.direct as u8
         );
+        t += &format!("net={}\n", self.net);
         t += &format!("remote_mons={}\n", self.remote);
         if let Some((x, y)) = self.layout {
             t += &format!("layout={x},{y}\n");
@@ -217,6 +220,7 @@ impl Cfg {
             t += &format!("{k}={}:{}\n", h.mods, h.vk);
         }
         let _ = std::fs::write(p, t);
+        crate::range::set(&self.net);
     }
 }
 
@@ -515,6 +519,8 @@ struct CfgDto {
     remote: Vec<[i32; 4]>,
     layout: Option<[i32; 2]>,
     #[serde(default)]
+    net: String,
+    #[serde(default)]
     rev: u32,
     hk: Vec<HkDto>,
 }
@@ -530,6 +536,7 @@ impl CfgDto {
             auto: c.auto, two: c.two, direct: c.direct,
             remote: c.remote.split(';').filter_map(|m| { let n: Vec<i32> = m.split(',').filter_map(|x| x.trim().parse().ok()).collect(); (n.len() == 4).then(|| [n[0], n[1], n[2], n[3]]) }).collect(),
             layout: c.layout.map(|(x, y)| [x, y]),
+            net: c.net.clone(),
             rev: c.rev,
             hk: c.hk.iter().map(|h| HkDto { mods: h.mods, vk: h.vk }).collect(),
         }
@@ -546,6 +553,7 @@ impl CfgDto {
             side: self.side.min(3), auto: self.auto, two: self.two, direct: self.direct,
             remote: self.remote.iter().take(16).filter(|m| m[2] > 0 && m[3] > 0).map(|m| format!("{},{},{},{}", m[0], m[1], m[2], m[3])).collect::<Vec<_>>().join(";"),
             layout: self.layout.map(|l| (l[0], l[1])),
+            net: crate::range::Range::parse(&self.net).ok().flatten().map(|r| r.to_string()).unwrap_or_default(),
             rev: self.rev,
             hk,
         }
@@ -565,7 +573,7 @@ struct Init {
 
 #[tauri::command]
 fn init() -> Init {
-    let defaults = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, hk: DEFAULT_HK };
+    let defaults = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, net: String::new(), hk: DEFAULT_HK };
     let saved = Cfg::load();
     Init {
         cfg: CfgDto::from_cfg(saved.as_ref().unwrap_or(&defaults)),
@@ -588,6 +596,13 @@ fn init() -> Init {
 struct LocalIp {
     main: Option<String>,
     all: Vec<String>,
+    ranges: Vec<String>, // faixas em que este PC tem IP
+}
+
+/// Confere a faixa digitada e devolve no formato padrao (192.168.80.x).
+#[tauri::command]
+fn net_range(text: String) -> Result<String, String> {
+    Ok(crate::range::Range::parse(&text)?.map(|r| r.to_string()).unwrap_or_default())
 }
 
 #[tauri::command]
@@ -601,12 +616,15 @@ fn local_ip() -> LocalIp {
     let mut all: Vec<String> = crate::discovery::local_ipv4s().iter().map(|ip| ip.to_string()).collect();
     all.sort();
     all.dedup();
-    LocalIp { main: main.or_else(|| all.first().cloned()), all }
+    let mut ranges: Vec<String> = all.iter().filter_map(|ip| crate::range::Range::parse(ip).ok().flatten()).map(|r| r.to_string()).collect();
+    ranges.dedup();
+    let ok = |ip: &String| ip.parse().is_ok_and(crate::range::allows);
+    LocalIp { main: main.filter(ok).or_else(|| all.iter().find(|ip| ok(ip)).cloned()), all, ranges }
 }
 
 /// O que este PC anuncia na rede: a porta e se esta esperando conexao.
 fn beacon_info() -> (String, &'static str) {
-    let c = Cfg::load().unwrap_or_else(|| Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, hk: DEFAULT_HK });
+    let c = Cfg::load().unwrap_or_else(|| Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, net: String::new(), hk: DEFAULT_HK });
     let port = if c.port.trim().is_empty() { "7777".to_string() } else { c.port.trim().to_string() };
     let running = CHILD.lock().unwrap().is_some();
     let waiting = c.mode == 1 || ((c.mode == 0 || c.mode == 4) && c.ip.trim().is_empty());
@@ -618,11 +636,12 @@ fn beacon_info() -> (String, &'static str) {
 struct PeersDto {
     list: Vec<crate::discovery::Peer>,
     listening: bool,
+    outside: usize, // PCs escondidos por estarem fora da faixa escolhida
 }
 
 #[tauri::command]
 fn peers() -> PeersDto {
-    PeersDto { list: crate::discovery::peers(), listening: crate::discovery::listening() }
+    PeersDto { list: crate::discovery::peers(), listening: crate::discovery::listening(), outside: crate::discovery::outside() }
 }
 
 #[tauri::command]
@@ -768,7 +787,7 @@ fn start(cfg: CfgDto) -> Result<(), String> {
     }
     c.save();
     stop_engine();
-    start_engine(c.mode, &c.ip, &c.port, &c.pass, c.side)
+    start_engine(c.mode, &c.ip, &c.port, &c.pass, c.side, &c.net)
 }
 
 #[tauri::command]
@@ -837,9 +856,12 @@ pub fn run() {
     crate::engine::show_cursor();
     let hidden = std::env::args().any(|a| a == "--autostart") && config_path().exists();
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![init, local_ip, peers, monitors, grant_input, cursor_get, cursor_set, cursor_image, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
+        .invoke_handler(tauri::generate_handler![init, local_ip, net_range, peers, monitors, grant_input, cursor_get, cursor_set, cursor_image, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
+            if let Some(c) = Cfg::load() {
+                crate::range::set(&c.net);
+            }
             crate::discovery::start(beacon_info);
             let win = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()));
             // so na compilacao de testes: deixa um script controlar a tela (nunca vai na release)

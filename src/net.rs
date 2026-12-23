@@ -404,18 +404,40 @@ fn session(mut stream: TcpStream, key: [u8; 32], connector: bool, my_side: u8) {
     }
 }
 
+/// O endereco esta na faixa de rede escolhida? (sem faixa, todos estao)
+fn in_range(a: &std::net::SocketAddr) -> bool {
+    match a.ip() {
+        std::net::IpAddr::V4(v4) => crate::range::allows(v4),
+        std::net::IpAddr::V6(_) => crate::range::current().is_none(),
+    }
+}
+
 /// Inicia a rede em segundo plano. `connect_to` = Some((ip, porta)) conecta; None escuta em `port`.
 pub fn start(connect_to: Option<(String, u16)>, port: u16, password: &str, my_side: u8, wake: fn()) {
     *WAKE.lock().unwrap() = Some(wake);
     let key = derive_key(password);
     let open = password.is_empty(); // sem senha: so rede local
+    crate::range::set(&std::env::var("HORUS_NET").unwrap_or_default());
+    if let Some(r) = crate::range::current() {
+        println!("[rede] usando so a faixa {r}");
+        if !crate::discovery::local_ipv4s().iter().any(|ip| r.contains(*ip)) {
+            println!("[aviso] Este PC nao tem IP na faixa {r} agora. Confira o cabo ou o Wi-Fi dessa rede, ou troque a faixa em Conexao.");
+        }
+    }
     match connect_to {
         Some((ip, p)) => {
             std::thread::spawn(move || {
                 let mut last = String::new(); // so repete o erro quando o motivo muda
                 loop {
-                    let addr = (ip.as_str(), p).to_socket_addrs().ok().and_then(|mut a| a.next());
+                    let all: Vec<_> = (ip.as_str(), p).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
+                    // um nome de PC pode ter um IP em cada rede: vale o da faixa escolhida
+                    let addr = all.iter().copied().find(in_range);
                     match addr {
+                        None if !all.is_empty() => {
+                            let r = crate::range::current().map(|r| r.to_string()).unwrap_or_default();
+                            let m = format!("O IP {ip} esta fora da faixa escolhida ({r}). Use o IP do outro PC nessa faixa, ou troque a faixa em Conexao.");
+                            if m != last { println!("[erro] {m}"); last = m; }
+                        }
                         None => {
                             let m = format!("O endereco \"{ip}\" nao e um IP valido. Confira o IP do outro PC (use o numero do ipconfig, como 192.168.0.15).");
                             if m != last { println!("[erro] {m}"); last = m; }
@@ -447,8 +469,18 @@ pub fn start(connect_to: Option<(String, u16)>, port: u16, password: &str, my_si
                     }
                 };
                 println!("[rede] aguardando conexao na porta {port}...");
+                let mut refused = None; // o outro tenta de novo a cada segundo: avisa uma vez so
                 for c in l.incoming() {
                     if let Ok(s) = c {
+                        let from = s.peer_addr().ok();
+                        if !from.as_ref().is_some_and(in_range) {
+                            let ip = from.map(|a| a.ip());
+                            if ip != refused {
+                                println!("[aviso] Conexao de {} recusada: fora da faixa escolhida.", ip.map(|i| i.to_string()).unwrap_or_default());
+                                refused = ip;
+                            }
+                            continue;
+                        }
                         println!("[rede] conexao de {:?}", s.peer_addr().ok());
                         if open && !is_local_peer(&s) {
                             println!("[aviso] Conexao recusada: sem senha so aceito PCs da rede local.");

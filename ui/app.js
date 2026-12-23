@@ -212,7 +212,8 @@ async function render() {
   $("port").disabled = running || !net;
   $("pass").disabled = running || !net;
   $("ip-label").textContent = m === 2 ? "IP do outro PC" : m === 1 || !net ? "IP do outro PC (nao usado)" : "IP do outro PC (opcional)";
-  $("conn-note").textContent = !net ? "Este modo nao usa rede." : m === 2 ? "Use o IP do topo da tela do outro PC." : "Ou clique em Conectar no Status.";
+  $("net").disabled = running || !net;
+  drawRanges();
 
   $("c-mon").classList.toggle("off", m !== 0);
   $("mon-add").disabled = fromNet;
@@ -367,12 +368,56 @@ async function update() {
   btn.disabled = false;
 }
 
+// ---------- faixa de rede (varias redes no mesmo PC: usa so a escolhida)
+let myRanges = [];
+function drawRanges() {
+  const s = $("net");
+  const list = [["", "Todas"], ...myRanges.map((r) => [r, r])];
+  if (cfg.net && !myRanges.includes(cfg.net)) list.push([cfg.net, cfg.net + " (sem IP aqui)"]);
+  list.push(["?", "Outra..."]);
+  const key = JSON.stringify(list);
+  if (s.dataset.key !== key) {
+    s.dataset.key = key;
+    s.replaceChildren(...list.map(([v, t]) => new Option(t, v)));
+  }
+  s.value = cfg.net;
+}
+function setRange(v) {
+  cfg.net = v;
+  if (!running) setStatus("idle", "Parado", "Escolha o modo e clique em Iniciar.");
+  save();
+  log("[ui] " + (v ? "usando so a faixa " + v : "usando todas as redes"), "me");
+  render();
+  // o lado Rust recebe a faixa nova pelo save()
+  setTimeout(() => { refreshIp(); refreshPeers(); }, 150);
+}
+function bindRange() {
+  const s = $("net"), own = $("net-own");
+  const typing = (on) => { s.hidden = on; own.hidden = !on; };
+  s.onchange = () => {
+    if (s.value !== "?") { setRange(s.value); return; }
+    own.value = cfg.net;
+    typing(true);
+    own.focus();
+  };
+  own.onkeydown = (e) => { if (e.key === "Enter") own.blur(); if (e.key === "Escape") { own.value = cfg.net; own.blur(); } };
+  own.onblur = async () => {
+    typing(false);
+    try {
+      const v = await invoke("net_range", { text: own.value });
+      if (v !== cfg.net) setRange(v); else drawRanges();
+    } catch (e) { drawRanges(); setStatus("err", "Faixa invalida", String(e)); }
+  };
+}
+
 // ---------- IP deste PC
 async function refreshIp() {
   try {
     const r = await invoke("local_ip");
     myIp = r.main;
-    $("t-ipv").textContent = myIp || "sem rede";
+    $("t-ipv").textContent = myIp || (cfg.net ? "sem IP" : "sem rede");
+    myRanges = r.ranges;
+    drawRanges();
     $("t-ip").title = (r.all.length > 1 ? "Todos: " + r.all.join(", ") + "\n" : "") + "Clique para copiar";
   } catch (e) {}
 }
@@ -386,7 +431,7 @@ async function refreshPeers() {
   const box = $("peers");
   // conectado: a lista some (nao precisa mais) e o status volta a ter o espaco todo
   const show = cfg.mode !== 3 && st.kind !== "ok" && st.kind !== "ctl";
-  const key = JSON.stringify([r, cfg.mode, cfg.ip, cfg.port, running, show]);
+  const key = JSON.stringify([r, cfg.mode, cfg.net, cfg.ip, cfg.port, running, show]);
   if (box.dataset.key === key) return;
   box.dataset.key = key;
   box.innerHTML = "";
@@ -397,7 +442,9 @@ async function refreshPeers() {
     return;
   }
   if (!peerList.length) {
-    box.innerHTML = '<span class="hint">Procurando PCs na rede... abra o Horus no outro PC.</span>';
+    box.innerHTML = '<span class="hint"></span>';
+    box.firstChild.textContent = r.outside ? `${r.outside} PC(s) fora da faixa ${cfg.net}. Troque a faixa em Conexao.`
+      : cfg.net ? `Procurando na faixa ${cfg.net}...` : "Procurando PCs na rede... abra o Horus no outro PC.";
     return;
   }
   for (const p of peerList.slice(0, 2)) {
@@ -460,6 +507,7 @@ function setPerm(ok) {
 
 // ---------- ligacoes
 function bind() {
+  bindRange();
   $("ip").oninput = (e) => { cfg.ip = e.target.value; save(); };
   $("port").oninput = (e) => { cfg.port = e.target.value.replace(/\D/g, "").slice(0, 5); e.target.value = cfg.port; save(); render(); };
   $("pass").oninput = (e) => { cfg.pass = e.target.value; save(); };

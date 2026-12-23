@@ -78,6 +78,13 @@ fecha o programa. `Ctrl+Alt+End` é a saída de emergência fixa.
 reconexão automática), envio em fila separada (rede lenta nunca trava mouse/teclado) e vigia que
 libera o mouse/teclado se o programa travar.
 
+## PC com mais de uma rede
+
+Se o PC tem IP em varias faixas (192.168.0.x, 192.168.80.x, VPN, maquina virtual), escolha em
+**Conexao > Faixa** a rede que o Horus deve usar. A busca, o IP mostrado no topo e a conexao passam a
+usar so ela, e conexoes vindas de outras faixas sao recusadas. **Outra...** aceita uma faixa digitada:
+`192.168.80.x`, `10.0.x.x` ou `192.168.80.0/22`. Escolha a mesma faixa nos dois PCs.
+
 ## Aba Mouse (Windows)
 
 Muda a aparencia do cursor do outro PC (quando ele aparece aqui) e do cursor deste PC:

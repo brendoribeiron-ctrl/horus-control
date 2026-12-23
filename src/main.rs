@@ -19,6 +19,7 @@ mod geom;
 mod gui;
 mod keys;
 mod net;
+mod range;
 mod ui;
 mod updater;
 
