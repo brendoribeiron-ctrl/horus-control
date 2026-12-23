@@ -55,6 +55,10 @@ pub struct Pic {
     pub px: Vec<u8>,
 }
 
+/// Quadros de um cursor e o tempo de cada um, em ms. Os parados tem um quadro so.
+pub type Anim = Vec<(Pic, u32)>;
+const MAX_FRAMES: usize = 240;
+
 fn file(name: &str) -> std::path::PathBuf {
     crate::ui::config_path().with_file_name(name)
 }
@@ -86,17 +90,19 @@ fn image_file(own: bool) -> &'static str {
     if own { "cursor_own.bin" } else { "cursor_red.bin" }
 }
 
-/// Guarda a imagem escolhida (RGBA vindo da tela).
-pub fn save_image(own: bool, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
-    if w == 0 || h == 0 || w > MAX as u32 || h > MAX as u32 || rgba.len() != (w * h * 4) as usize {
+/// Guarda a imagem escolhida: quadros RGBA do mesmo tamanho e o tempo de cada um, em ms.
+pub fn save_image(own: bool, w: u32, h: u32, ms: &[u32], rgba: &[u8]) -> Result<(), String> {
+    let one = (w as usize) * (h as usize) * 4;
+    if w == 0 || h == 0 || w > MAX as u32 || h > MAX as u32 || ms.is_empty() || ms.len() > MAX_FRAMES || rgba.len() != one * ms.len() {
         return Err("imagem invalida".into());
     }
     if rgba.chunks(4).all(|p| p[3] == 0) {
         return Err("a imagem e toda transparente".into());
     }
-    let mut out = Vec::with_capacity(rgba.len() + 8);
-    out.extend(w.to_le_bytes());
-    out.extend(h.to_le_bytes());
+    let mut out = b"HCF1".to_vec();
+    for n in [w, h, ms.len() as u32].iter().chain(ms) {
+        out.extend(n.to_le_bytes());
+    }
     out.extend(rgba);
     write(image_file(own), &out)
 }
@@ -105,18 +111,34 @@ pub fn has_image(own: bool) -> bool {
     load_image(own).is_some()
 }
 
-fn load_image(own: bool) -> Option<Pic> {
+fn load_image(own: bool) -> Option<Anim> {
     let d = std::fs::read(file(image_file(own))).ok()?;
     let n = |i: usize| d.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let (w, h) = (n(0)?, n(4)?);
-    if w == 0 || h == 0 || w > MAX as u32 || h > MAX as u32 || d.len() != 8 + (w * h * 4) as usize {
+    // sem "HCF1" no comeco e o formato da 0.8 e 0.9: largura, altura e um quadro so
+    let (w, h, ms, at) = if d.starts_with(b"HCF1") {
+        let k = n(12)? as usize;
+        if k == 0 || k > MAX_FRAMES {
+            return None;
+        }
+        (n(4)?, n(8)?, (0..k).map(|i| n(16 + i * 4)).collect::<Option<Vec<u32>>>()?, 16 + k * 4)
+    } else {
+        (n(0)?, n(4)?, vec![0], 8)
+    };
+    if w == 0 || h == 0 || w > MAX as u32 || h > MAX as u32 {
         return None;
     }
-    let px = d[8..].chunks(4).flat_map(|p| {
-        let m = |c: u8| (c as u32 * p[3] as u32 / 255) as u8;
-        [m(p[2]), m(p[1]), m(p[0]), p[3]]
-    }).collect();
-    Some(Pic { w: w as i32, h: h as i32, hot: (0, 0), px })
+    let one = (w * h * 4) as usize;
+    if d.len() != at + one * ms.len() {
+        return None;
+    }
+    let frames = d[at..].chunks(one).zip(ms).map(|(f, t)| {
+        let px = f.chunks(4).flat_map(|p| {
+            let m = |c: u8| (c as u32 * p[3] as u32 / 255) as u8;
+            [m(p[2]), m(p[1]), m(p[0]), p[3]]
+        }).collect();
+        (Pic { w: w as i32, h: h as i32, hot: (0, 0), px }, t)
+    });
+    Some(frames.collect())
 }
 
 // ---------------------------------------------------------------- contas de pixel
@@ -177,28 +199,107 @@ fn resize(p: &Pic, w: i32, h: i32) -> Pic {
 }
 
 /// Aplica a aparencia a uma seta do Windows (`base`).
-fn dress(l: &Look, own: bool, base: &Pic) -> Pic {
+fn dress(l: &Look, own: bool, base: &Pic) -> Anim {
     let pct = l.size.clamp(50, 400) as i32;
     if l.kind == "scheme" {
-        if let Some(p) = scheme_files(l).first().and_then(|f| file_pic(&f.2, base.w * pct / 100)) {
-            return p;
+        if let Some(a) = scheme_files(l).first().and_then(|f| file_anim(&f.2, base.w * pct / 100)) {
+            return a;
         }
     }
     if l.kind == "image" {
         if let Some(img) = load_image(own) {
             // a imagem cabe no quadrado da seta, sem esticar
             let side = (base.w.max(base.h) * pct / 100).clamp(8, MAX);
-            let big = img.w.max(img.h);
-            let mut r = resize(&img, img.w * side / big, img.h * side / big);
-            r.hot = (((r.w - 1) * l.hot[0].min(100) as i32) / 100, ((r.h - 1) * l.hot[1].min(100) as i32) / 100);
-            return r;
+            return img.iter().map(|(f, ms)| {
+                let big = f.w.max(f.h);
+                let mut r = resize(f, f.w * side / big, f.h * side / big);
+                r.hot = (((r.w - 1) * l.hot[0].min(100) as i32) / 100, ((r.h - 1) * l.hot[1].min(100) as i32) / 100);
+                (r, *ms)
+            }).collect();
         }
     }
+    // imagem ou pacote sumido: o 2o cursor continua colorido, para nao se confundir com o daqui
+    let paint = l.kind == "color" || (!own && l.kind != "win");
+    vec![(plain(l, paint, base), 0)]
+}
+
+/// Seta do Windows no tamanho pedido, pintada ou nao.
+fn plain(l: &Look, paint: bool, base: &Pic) -> Pic {
     let big = base.w.max(base.h).max(1);
-    let pct = pct.min(MAX * 100 / big);
+    let pct = (l.size.clamp(50, 400) as i32).min(MAX * 100 / big);
     let p = resize(base, base.w * pct / 100, base.h * pct / 100);
-    // imagem sumida: o 2o cursor continua colorido, para nao se confundir com o daqui
-    if l.kind == "color" || (!own && l.kind != "win") { tint(&p, l.color) } else { p }
+    if paint { tint(&p, l.color) } else { p }
+}
+
+// ---------------------------------------------------------------- arquivos .cur e .ani
+
+/// Tempo de cada passo de um .ani, em ms (um passo so = .cur, parado).
+fn ani_steps(d: &[u8]) -> Vec<u32> {
+    let n = |i: usize| d.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if d.len() < 12 || &d[..4] != b"RIFF" || &d[8..12] != b"ACON" {
+        return vec![0];
+    }
+    let (mut steps, mut rate, mut rates) = (1usize, 6u32, Vec::new());
+    let mut at = 12;
+    while let (Some(id), Some(len)) = (d.get(at..at + 4), n(at + 4)) {
+        let body = at + 8;
+        if id == b"anih" {
+            steps = n(body + 8).unwrap_or(1).clamp(1, MAX_FRAMES as u32) as usize;
+            rate = n(body + 28).unwrap_or(6);
+        } else if id == b"rate" {
+            rates = (0..(len as usize / 4).min(MAX_FRAMES)).filter_map(|i| n(body + i * 4)).collect();
+        }
+        at = body.saturating_add(len as usize).saturating_add(len as usize & 1);
+    }
+    // os tempos sao em 1/60 de segundo
+    (0..steps).map(|i| rates.get(i).copied().unwrap_or(rate).clamp(1, 600) * 1000 / 60).collect()
+}
+
+/// .cur de 32 bits com este desenho, num quadrado (o Windows estica o que nao for quadrado).
+fn cur_bytes(p: &Pic) -> Vec<u8> {
+    let s = p.w.max(p.h) as usize;
+    let mask = s.div_ceil(32) * 4 * s;
+    let mut o = Vec::with_capacity(62 + s * s * 4 + mask);
+    for v in [0u16, 2, 1] { o.extend(v.to_le_bytes()); }
+    o.extend([s as u8, s as u8, 0, 0]); // 256 vira 0, como o formato pede
+    for v in [p.hot.0 as u16, p.hot.1 as u16] { o.extend(v.to_le_bytes()); }
+    for v in [(40 + s * s * 4 + mask) as u32, 22, 40, s as u32, s as u32 * 2] { o.extend(v.to_le_bytes()); }
+    for v in [1u16, 32] { o.extend(v.to_le_bytes()); }
+    o.extend([0u8; 24]);
+    for y in (0..s).rev() {
+        for x in 0..s {
+            if x < p.w as usize && y < p.h as usize {
+                let c = &p.px[(y * p.w as usize + x) * 4..][..4];
+                let f = |v: u8| if c[3] == 0 { 0 } else { (v as u32 * 255 / c[3] as u32).min(255) as u8 };
+                o.extend([f(c[0]), f(c[1]), f(c[2]), c[3]]);
+            } else {
+                o.extend([0; 4]);
+            }
+        }
+    }
+    o.resize(o.len() + mask, 0);
+    o
+}
+
+/// Monta um .ani (o formato de cursor animado do Windows) com estes quadros.
+fn ani_bytes(a: &Anim) -> Vec<u8> {
+    fn chunk(o: &mut Vec<u8>, id: &[u8; 4], body: &[u8]) {
+        o.extend(id);
+        o.extend((body.len() as u32).to_le_bytes());
+        o.extend(body);
+        if body.len() % 2 == 1 { o.push(0); }
+    }
+    let n = a.len() as u32;
+    let nums = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let mut body = b"ACON".to_vec();
+    chunk(&mut body, b"anih", &nums(&[36, n, n, 0, 0, 0, 0, 6, 1]));
+    chunk(&mut body, b"rate", &nums(&a.iter().map(|(_, ms)| (ms * 60 / 1000).max(1)).collect::<Vec<_>>()));
+    let mut list = b"fram".to_vec();
+    for (p, _) in a { chunk(&mut list, b"icon", &cur_bytes(p)); }
+    chunk(&mut body, b"LIST", &list);
+    let mut o = Vec::new();
+    chunk(&mut o, b"RIFF", &body);
+    o
 }
 
 // ---------------------------------------------------------------- setas do Windows
@@ -206,7 +307,7 @@ fn dress(l: &Look, own: bool, base: &Pic) -> Pic {
 /// Seta do sistema como esta agora: desenha em fundo preto e em fundo branco e tira a
 /// transparencia da diferenca (funciona com qualquer tipo de cursor).
 pub fn capture(id: u32) -> Option<Pic> {
-    unsafe { draw(LoadCursorW(None, PCWSTR(id as usize as *const u16)).ok()?) }
+    unsafe { draw(LoadCursorW(None, PCWSTR(id as usize as *const u16)).ok()?, 0) }
 }
 
 /// Abre um .cur ou .ani no tamanho pedido (os animados continuam animados).
@@ -216,11 +317,12 @@ fn load_file(p: &std::path::Path, size: i32) -> Option<HCURSOR> {
     unsafe { LoadImageW(None, &name, IMAGE_CURSOR, size, size, LR_LOADFROMFILE).ok().map(|h| HCURSOR(h.0)) }
 }
 
-fn file_pic(p: &std::path::Path, size: i32) -> Option<Pic> {
+fn file_anim(p: &std::path::Path, size: i32) -> Option<Anim> {
     let c = load_file(p, size)?;
-    let pic = draw(c);
+    let steps = ani_steps(&std::fs::read(p).unwrap_or_default());
+    let a: Anim = steps.iter().enumerate().map_while(|(k, ms)| draw(c, k as u32).map(|p| (p, *ms))).collect();
     unsafe { let _ = DestroyCursor(c); }
-    pic
+    (!a.is_empty()).then_some(a)
 }
 
 /// Formas do pacote escolhido; vazio se ele sumiu ou nao tem a seta normal.
@@ -229,8 +331,8 @@ fn scheme_files(l: &Look) -> Vec<(u32, &'static str, std::path::PathBuf)> {
     if f.first().is_some_and(|f| f.0 == ARROW) { f } else { Vec::new() }
 }
 
-/// Desenho (primeiro quadro) de um cursor.
-fn draw(cur: HCURSOR) -> Option<Pic> {
+/// Desenho de um cursor (`step`: o quadro, nos animados).
+fn draw(cur: HCURSOR, step: u32) -> Option<Pic> {
     unsafe {
         let icon = HICON(cur.0);
         let mut ii = ICONINFO::default();
@@ -248,7 +350,7 @@ fn draw(cur: HCURSOR) -> Option<Pic> {
         let render = |bg: u8| -> Option<Vec<u8>> {
             let (dc, bmp, bits) = new_dib(w, h)?;
             std::ptr::write_bytes(bits, bg, (w * h * 4) as usize);
-            let ok = DrawIconEx(dc, 0, 0, icon, w, h, 0, None, DI_NORMAL).is_ok();
+            let ok = DrawIconEx(dc, 0, 0, icon, w, h, step, None, DI_NORMAL).is_ok();
             let _ = GdiFlush();
             let out = std::slice::from_raw_parts(bits, (w * h * 4) as usize).to_vec();
             let _ = DeleteDC(dc);
@@ -325,10 +427,9 @@ static OWN_ON: AtomicBool = AtomicBool::new(false);
 /// Setas ja prontas, para nao desenhar tudo a cada volta do cursor.
 struct Ready {
     stamp: Option<SystemTime>,
-    pct: i32,
     arrow: Option<Pic>, // seta original do Windows
     set: Vec<(u32, Pic)>,
-    files: Vec<(u32, std::path::PathBuf)>, // pacote: abre de novo a cada vez, para manter a animacao
+    files: Vec<(u32, std::path::PathBuf, i32)>, // pacote ou imagem animada, e o tamanho: abre de novo a cada vez, para manter a animacao
 }
 static READY: Mutex<Option<Ready>> = Mutex::new(None);
 
@@ -381,25 +482,30 @@ pub fn apply() {
         let l = load().own;
         // agora as setas sao as originais: e a hora de copiar
         let arrow = capture(ARROW);
-        let files: Vec<_> = if l.kind == "scheme" { scheme_files(&l).into_iter().map(|f| (f.0, f.2)).collect() } else { Vec::new() };
-        let set = if !files.is_empty() {
-            Vec::new()
-        } else if l.kind == "image" && has_image(true) {
-            arrow.iter().map(|a| (ARROW, dress(&l, true, a))).collect()
-        } else if l.kind == "color" || l.size != 100 {
-            TINTED.iter().filter_map(|&id| capture(id).map(|p| (id, dress(&l, true, &p)))).collect()
-        } else {
-            Vec::new()
-        };
-        *g = Some(Ready { stamp: now, arrow, set, files, pct: l.size.clamp(50, 400) as i32 });
+        let size = arrow.as_ref().map_or(32, |a| a.w) * l.size.clamp(50, 400) as i32 / 100;
+        let mut files: Vec<_> = if l.kind == "scheme" { scheme_files(&l).into_iter().map(|f| (f.0, f.2, size)).collect() } else { Vec::new() };
+        let mut set = Vec::new();
+        if l.kind == "image" && has_image(true) {
+            if let Some(mut a) = arrow.as_ref().map(|a| dress(&l, true, a)) {
+                if a.len() > 1 {
+                    if write("cursor_own.ani", &ani_bytes(&a)).is_ok() {
+                        files.push((ARROW, file("cursor_own.ani"), a[0].0.w.max(a[0].0.h)));
+                    }
+                } else {
+                    set.push((ARROW, a.remove(0).0));
+                }
+            }
+        } else if files.is_empty() && (l.kind == "color" || l.size != 100) {
+            set = TINTED.iter().filter_map(|&id| capture(id).map(|p| (id, plain(&l, l.kind == "color", &p)))).collect();
+        }
+        *g = Some(Ready { stamp: now, arrow, set, files });
     }
     if let Some(r) = g.as_ref() {
         for (id, p) in &r.set {
             unsafe { set_system(*id, p) };
         }
-        let size = r.arrow.as_ref().map_or(32, |a| a.w) * r.pct / 100;
-        for (id, p) in &r.files {
-            if let Some(c) = load_file(p, size) {
+        for (id, p, size) in &r.files {
+            if let Some(c) = load_file(p, *size) {
                 unsafe { let _ = SetSystemCursor(c, SYSTEM_CURSOR_ID(*id)); } // o Windows fica com o cursor
             }
         }
@@ -417,19 +523,25 @@ fn original_arrow() -> Option<Pic> {
 }
 
 /// Desenho do cursor do outro PC (false) ou deste PC (true), com a aparencia gravada.
-pub fn picture(own: bool) -> Option<Pic> {
+pub fn picture(own: bool) -> Option<Anim> {
     let l = load();
     Some(dress(if own { &l.own } else { &l.red }, own, &original_arrow()?))
 }
 
+/// O cursor deste PC como esta na tela agora (para o desenho que fica no lugar dele).
+pub fn current() -> Option<Anim> {
+    let k = load().own.kind;
+    if OWN_ON.load(Ordering::SeqCst) && (k == "scheme" || k == "image") { picture(true) } else { capture(ARROW).map(|p| vec![(p, 0)]) }
+}
+
 /// Todas as formas do pacote, para mostrar na tela: (nome, desenho). Vazio se nao for pacote.
-pub fn sheet(own: bool) -> Vec<(&'static str, Pic)> {
+pub fn sheet(own: bool) -> Vec<(&'static str, Anim)> {
     let l = load();
     let l = if own { l.own } else { l.red };
     if l.kind != "scheme" {
         return Vec::new();
     }
-    scheme_files(&l).iter().filter_map(|f| file_pic(&f.2, 32 * l.size.clamp(50, 200) as i32 / 100).map(|p| (f.1, p))).collect()
+    scheme_files(&l).iter().filter_map(|f| file_anim(&f.2, 32 * l.size.clamp(50, 200) as i32 / 100).map(|p| (f.1, p))).collect()
 }
 
 #[cfg(test)]
@@ -469,5 +581,28 @@ mod tests {
         let mut p = solid(4, 4, [255, 255, 255, 255]);
         p.px[..3].fill(0);
         assert_eq!(&tint(&p, [10, 200, 30]).px[..4], &[0, 0, 0, 255]);
+    }
+
+    /// O .ani montado aqui e aberto pelo proprio Windows: todos os quadros, cores, tempos e a ponta.
+    #[test]
+    fn ani_abre_no_windows() {
+        let cores = [[0u8, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255]];
+        let a: Anim = cores.iter().enumerate().map(|(i, c)| (Pic { hot: (5, 3), ..solid(32, 20, *c) }, 100 * (i as u32 + 1))).collect();
+        let bytes = ani_bytes(&a);
+        assert_eq!(ani_steps(&bytes), vec![100, 200, 300]);
+        let p = std::env::temp_dir().join(format!("horus-teste-{}.ani", std::process::id()));
+        std::fs::write(&p, &bytes).unwrap();
+        let r = file_anim(&p, 32);
+        let _ = std::fs::remove_file(&p);
+        let r = r.expect("o Windows nao abriu o .ani");
+        assert_eq!(r.len(), 3);
+        for (i, (f, _)) in r.iter().enumerate() {
+            assert_eq!((f.w, f.h, f.hot), (32, 32, (5, 3)));
+            let at = (10 * 32 + 10) * 4;
+            assert_eq!(f.px[at..at + 4], cores[i], "quadro {i}");
+            assert_eq!(f.px[(25 * 32 + 10) * 4 + 3], 0, "sobra transparente");
+        }
+        assert_eq!(ani_steps(b"nada"), vec![0]);
+        assert_eq!(ani_steps(b"RIFF\xff\xff\xff\xffACONanih\xff\xff\xff\xff").len(), 1);
     }
 }

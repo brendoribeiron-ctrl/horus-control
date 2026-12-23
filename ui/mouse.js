@@ -2,7 +2,7 @@
 const CUR = [
   { key: "red", own: false, title: "Mouse do outro PC", kinds: [["color", "Cor"], ["scheme", "Pacote"], ["image", "Imagem"]],
     note: "O cursor do outro PC quando ele aparece nesta tela.",
-    packNote: "O cursor do outro PC usa a seta normal do pacote, parada." },
+    packNote: "O cursor do outro PC usa a seta normal do pacote." },
   { key: "own", own: true, title: "Mouse deste PC", kinds: [["win", "Do Windows"], ["color", "Cor"], ["scheme", "Pacote"], ["image", "Imagem"]],
     note: "So enquanto o Horus esta aberto. Ao sair, volta o cursor do Windows.",
     packNote: "Troca todas as formas, com animacao. Ao sair do Horus, volta o cursor do Windows." },
@@ -159,7 +159,7 @@ function drawPic(i) {
   const g = cv.getContext("2d");
   const sheet = curs.sheets[i];
   if (CUR[i].own && sheet.length > 1) { drawSheet(g, cv, sheet); return; }
-  const tmp = toCanvas(p);
+  const tmp = frameNow(p);
   const half = cv.width / 2, k = Math.min(1, (half - 8) / p.w, (cv.height - 8) / p.h);
   const w = p.w * k, h = p.h * k, y = Math.round((cv.height - h) / 2);
   const xs = [Math.round((half - w) / 2), Math.round(half + (half - w) / 2)];
@@ -179,18 +179,44 @@ function drawPic(i) {
   picBox[i] = { xs, y, w, h, dpr };
 }
 
-function toCanvas(p) {
-  const c = el("canvas");
-  c.width = p.w; c.height = p.h;
-  c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(p.rgba), p.w, p.h), 0, 0);
-  return c;
+// quadro que deve aparecer agora (os desenhos chegam em base64 e viram canvas na primeira vez)
+function frameNow(p) {
+  if (!p.cv) {
+    p.cv = p.frames.map((b) => {
+      const c = el("canvas");
+      c.width = p.w; c.height = p.h;
+      c.getContext("2d").putImageData(new ImageData(Uint8ClampedArray.from(atob(b), (x) => x.charCodeAt(0)), p.w, p.h), 0, 0);
+      return c;
+    });
+    p.total = p.ms.reduce((a, b) => a + b, 0);
+  }
+  return p.cv[frameIndex(p)];
 }
+function frameIndex(p) {
+  if (p.ms.length < 2 || !p.total) return 0;
+  let t = performance.now() % p.total, k = 0;
+  while (k < p.ms.length - 1 && t >= p.ms[k]) t -= p.ms[k++];
+  return k;
+}
+
+// anima os desenhos enquanto a aba esta aberta; so redesenha quando algum quadro muda
+const drawn = ["", ""];
+function animate() {
+  if (curs && !$("v-mouse").hidden) CUR.forEach((c, i) => {
+    const list = [curs.pics[i], ...(c.own ? curs.sheets[i].map((x) => x[1]) : [])].filter((p) => p && p.total);
+    if (!list.some((p) => p.ms.length > 1)) return;
+    const key = list.map(frameIndex).join();
+    if (key !== drawn[i]) { drawn[i] = key; drawPic(i); }
+  });
+  requestAnimationFrame(animate);
+}
+requestAnimationFrame(animate);
 
 // pacote: todas as formas, metade em fundo escuro e metade em claro
 function drawSheet(g, cv, sheet) {
   const half = cv.width / 2, cols = 3, rows = Math.ceil(sheet.length / cols), cw = half / cols, ch = cv.height / rows;
   sheet.forEach(([, p], n) => {
-    const c = toCanvas(p), k = Math.min(1, (cw - 6) / p.w, (ch - 6) / p.h);
+    const c = frameNow(p), k = Math.min(1, (cw - 6) / p.w, (ch - 6) / p.h);
     const x = (n % cols) * cw + (cw - p.w * k) / 2, y = Math.floor(n / cols) * ch + (ch - p.h * k) / 2;
     for (const o of [0, half]) g.drawImage(c, Math.round(x + o), Math.round(y), p.w * k, p.h * k);
   });
@@ -220,21 +246,63 @@ function pickHot(i, e) {
 // ---------- imagem escolhida pelo usuario
 function chooseImage(i) { pickFor = i; $("cur-file").value = ""; $("cur-file").click(); }
 
-// .ani e um RIFF com varios .cur dentro: usa o primeiro quadro
-function firstFrame(buf) {
+const FRAMES_MAX = 60;
+
+// .ani e um RIFF com varios .cur dentro: devolve os passos na ordem, com o tempo de cada um
+function readAni(buf) {
   const u = new Uint8Array(buf), v = new DataView(buf);
   const tag = (o) => String.fromCharCode(...u.subarray(o, o + 4));
-  if (u.length < 12 || tag(0) !== "RIFF" || tag(8) !== "ACON") return buf;
+  if (u.length < 12 || tag(0) !== "RIFF" || tag(8) !== "ACON") return null;
+  const icons = [];
+  let rate = 6, rates = [], seq = [];
+  const nums = (o, n) => Array.from({ length: Math.floor(n / 4) }, (_, k) => v.getUint32(o + k * 4, true));
   const walk = (o, end) => {
     while (o + 8 <= end) {
-      const id = tag(o), n = v.getUint32(o + 4, true);
-      if (id === "icon") return buf.slice(o + 8, o + 8 + n);
-      if (id === "LIST") { const r = walk(o + 12, Math.min(end, o + 8 + n)); if (r) return r; }
-      o += 8 + n + (n & 1);
+      const id = tag(o), n = Math.min(v.getUint32(o + 4, true), end - o - 8), b = o + 8;
+      if (id === "icon") icons.push(buf.slice(b, b + n));
+      else if (id === "LIST") walk(b + 4, b + n);
+      else if (id === "anih" && n >= 32) rate = v.getUint32(b + 28, true) || 6;
+      else if (id === "rate") rates = nums(b, n);
+      else if (id === "seq ") seq = nums(b, n);
+      o = b + n + (n & 1);
     }
-    return null;
   };
-  return walk(12, u.length) || buf;
+  walk(12, u.length);
+  if (!icons.length) return null;
+  return (seq.length ? seq : icons.map((_, k) => k)).filter((k) => icons[k]).map((k, i) => ({ buf: icons[k], ms: ((rates[i] || rate) * 1000) / 60 }));
+}
+
+// quadros da imagem: [{ img, ms }]. GIF, WEBP e PNG podem ser animados
+async function readFrames(buf) {
+  const ani = readAni(buf);
+  if (ani) return Promise.all(ani.map(async (f) => ({ img: await createImageBitmap(new Blob([f.buf])), ms: f.ms })));
+  const u = new Uint8Array(buf);
+  const type = u[0] === 0x47 && u[1] === 0x49 ? "image/gif" : u[0] === 0x89 && u[1] === 0x50 ? "image/png" : u[0] === 0x52 && u[8] === 0x57 ? "image/webp" : "";
+  if (type && window.ImageDecoder) {
+    try {
+      const dec = new ImageDecoder({ data: buf.slice(0), type });
+      await dec.completed;
+      await dec.tracks.ready;
+      const out = [], n = dec.tracks.selectedTrack.frameCount;
+      for (let k = 0; n > 1 && k < Math.min(n, 600); k++) {
+        const { image } = await dec.decode({ frameIndex: k });
+        const ms = (image.duration || 100000) / 1000;
+        // muito quadro: junta os vizinhos, mantendo o tempo total
+        if (k % Math.ceil(Math.min(n, 600) / FRAMES_MAX) === 0) out.push({ img: await createImageBitmap(image), ms: ms <= 10 ? 100 : ms });
+        else out[out.length - 1].ms += ms <= 10 ? 100 : ms;
+        image.close();
+      }
+      dec.close();
+      if (out.length > 1) return out;
+    } catch (e) { /* abre como imagem parada */ }
+  }
+  return [{ img: await createImageBitmap(new Blob([buf])), ms: 0 }];
+}
+
+function toB64(u8) {
+  let s = "";
+  for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode(...u8.subarray(i, i + 32768));
+  return btoa(s);
 }
 
 // .cur traz a ponta do clique; a do maior desenho, que e o que o navegador abre
@@ -250,19 +318,26 @@ function curHot(buf) {
 }
 
 async function useImage(i, file) {
-  const buf = firstFrame(await file.arrayBuffer());
-  let bmp;
-  try { bmp = await createImageBitmap(new Blob([buf])); }
+  const buf = await file.arrayBuffer();
+  let list;
+  try { list = await readFrames(buf); }
   catch (e) { throw "Nao consegui abrir esse arquivo. Use PNG, JPG, GIF, WEBP, BMP, ICO, CUR ou ANI."; }
-  const k = Math.min(1, IMG_MAX / Math.max(bmp.width, bmp.height));
-  const w = Math.max(1, Math.round(bmp.width * k)), h = Math.max(1, Math.round(bmp.height * k));
+  const step = Math.ceil(list.length / FRAMES_MAX);
+  list = list.filter((f, k) => k % step === 0).map((f) => ({ img: f.img, ms: f.ms * step }));
+  const W = list[0].img.width, H = list[0].img.height, k = Math.min(1, IMG_MAX / Math.max(W, H));
+  const w = Math.max(1, Math.round(W * k)), h = Math.max(1, Math.round(H * k)), one = w * h * 4;
   const cv = el("canvas");
   cv.width = w; cv.height = h;
-  const g = cv.getContext("2d");
+  const g = cv.getContext("2d", { willReadFrequently: true });
   g.imageSmoothingQuality = "high";
-  g.drawImage(bmp, 0, 0, w, h);
-  const rgba = Array.from(g.getImageData(0, 0, w, h).data);
-  curs = await invoke("cursor_image", { own: CUR[i].own, w, h, rgba, hot: curHot(buf) });
+  const rgba = new Uint8Array(one * list.length);
+  list.forEach((f, n) => {
+    g.clearRect(0, 0, w, h);
+    g.drawImage(f.img, 0, 0, w, h);
+    rgba.set(g.getImageData(0, 0, w, h).data, one * n);
+  });
+  const ani = readAni(buf);
+  curs = await invoke("cursor_image", { own: CUR[i].own, w, h, ms: list.map((f) => Math.round(f.ms)), rgba: toB64(rgba), hot: curHot(ani ? ani[0].buf : buf) });
 }
 
 $("cur-file").onchange = async (e) => {

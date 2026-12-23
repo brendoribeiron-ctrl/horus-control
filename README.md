@@ -94,7 +94,7 @@ Muda a aparencia do cursor do outro PC (quando ele aparece aqui) e do cursor des
   que ja estao instalados e aceita pacotes baixados: em **Pacote > Adicionar**, escolha o arquivo `.inf` ou
   qualquer cursor da pasta (extraia o .zip antes). Nada e instalado no Windows.
 - **Imagem:** usa uma foto ou desenho seu (PNG, JPG, GIF, WEBP, BMP, ICO) ou um cursor pronto (CUR, ANI).
-  Clique no desenho para escolher a ponta do clique. GIF e ANI ficam parados, no primeiro quadro.
+  Clique no desenho para escolher a ponta do clique. GIF, WEBP e ANI animados continuam animados.
 - **Tamanho:** de 50% a 400%.
 
 O cursor deste PC so muda enquanto o Horus esta aberto; ao sair, volta o do Windows. A escolha vale em

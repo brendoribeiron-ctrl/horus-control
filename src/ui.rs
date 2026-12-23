@@ -685,7 +685,49 @@ struct PicDto {
     w: i32,
     h: i32,
     hot: [i32; 2],
-    rgba: Vec<u8>,
+    ms: Vec<u32>,        // tempo de cada quadro
+    frames: Vec<String>, // RGBA em base64
+}
+
+/// Base64: bem mais leve que uma lista de numeros para passar imagens entre a tela e o Rust.
+#[cfg(windows)]
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+#[cfg(windows)]
+fn to_b64(d: &[u8]) -> String {
+    let mut o = String::with_capacity(d.len().div_ceil(3) * 4);
+    for c in d.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            o.push(if i <= c.len() { B64[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    o
+}
+#[cfg(windows)]
+fn from_b64(s: &str) -> Option<Vec<u8>> {
+    let mut o = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits) = (0u32, 0);
+    for b in s.bytes().filter(|b| *b != b'=') {
+        let v = match b { b'A'..=b'Z' => b - b'A', b'a'..=b'z' => b - b'a' + 26, b'0'..=b'9' => b - b'0' + 52, b'+' => 62, b'/' => 63, _ => return None };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            o.push((acc >> bits) as u8);
+        }
+    }
+    Some(o)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn base64_ida_e_volta() {
+    assert_eq!(to_b64(b"Horus"), "SG9ydXM=");
+    for n in 0..20u8 {
+        let d: Vec<u8> = (0..n).map(|i| i.wrapping_mul(37).wrapping_add(200)).collect();
+        assert_eq!(from_b64(&to_b64(&d)).unwrap(), d);
+    }
+    assert!(from_b64("a*b").is_none());
 }
 
 #[cfg(windows)]
@@ -702,17 +744,19 @@ struct CursorDto {
 #[cfg(windows)]
 fn cursor_dto() -> CursorDto {
     use crate::cursor::*;
-    let dto = |p: Pic| {
-        PicDto {
-            w: p.w,
-            h: p.h,
-            hot: [p.hot.0, p.hot.1],
-            rgba: p.px.chunks(4).flat_map(|c| {
+    let dto = |a: Anim| PicDto {
+        w: a[0].0.w,
+        h: a[0].0.h,
+        hot: [a[0].0.hot.0, a[0].0.hot.1],
+        ms: a.iter().map(|f| f.1).collect(),
+        frames: a.iter().map(|(p, _)| {
+            let rgba: Vec<u8> = p.px.chunks(4).flat_map(|c| {
                 let a = c[3] as u32;
                 let f = |v: u8| if a == 0 { 0 } else { (v as u32 * 255 / a).min(255) as u8 };
                 [f(c[2]), f(c[1]), f(c[0]), c[3]]
-            }).collect(),
-        }
+            }).collect();
+            to_b64(&rgba)
+        }).collect(),
     };
     let pic = |own| picture(own).map(dto);
     let sheet = |own| sheet(own).into_iter().map(|(n, p)| (n, dto(p))).collect();
@@ -736,8 +780,8 @@ fn cursor_set(looks: crate::cursor::Looks) -> Result<CursorDto, String> {
 /// Guarda a imagem ja decodificada pela tela e passa a usa-la.
 #[cfg(windows)]
 #[tauri::command]
-fn cursor_image(own: bool, w: u32, h: u32, rgba: Vec<u8>, hot: [u8; 2]) -> Result<CursorDto, String> {
-    crate::cursor::save_image(own, w, h, &rgba)?;
+fn cursor_image(own: bool, w: u32, h: u32, ms: Vec<u32>, rgba: String, hot: [u8; 2]) -> Result<CursorDto, String> {
+    crate::cursor::save_image(own, w, h, &ms, &from_b64(&rgba).ok_or("imagem invalida")?)?;
     let mut l = crate::cursor::load();
     let k = if own { &mut l.own } else { &mut l.red };
     k.kind = "image".into();

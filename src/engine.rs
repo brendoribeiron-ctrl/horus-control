@@ -496,6 +496,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     1 => clipboard_tick(h),
                     2 => flush_move(),
                     4 => red_queue_tick(h),
+                    10 | 11 => anim_tick(h, w.0 - ANIM_TIMER),
                     _ => {
                         tick();
                         if st(|s| s.mode == Mode::Link) {
@@ -1931,12 +1932,45 @@ unsafe fn end_ghost(why: &str) {
 unsafe fn paint_cursors(red: HWND, main: HWND) -> bool {
     unsafe {
         let stamp = cursor::stamp();
-        let (Some(r), Some(m)) = (cursor::picture(false), cursor::capture(32512)) else { return false };
+        let (Some(red_a), Some(main_a)) = (cursor::picture(false), cursor::current()) else { return false };
+        let (r, m) = (&red_a[0].0, &main_a[0].0);
         let ok = put_layered(red, r.w, r.h, &r.px) && put_layered(main, m.w, m.h, &m.px);
         if ok {
             st(|s| { s.red_hot = r.hot; s.cur_hot = m.hot; s.look_stamp = stamp; });
+            let h = HWND(MSG_HWND.load(Ordering::SeqCst) as *mut _);
+            let mut g = ANIMS.lock().unwrap();
+            for (i, a) in [red_a, main_a].into_iter().enumerate() {
+                if a.len() > 1 {
+                    SetTimer(Some(h), ANIM_TIMER + i, a[0].1.max(10), None);
+                } else {
+                    let _ = KillTimer(Some(h), ANIM_TIMER + i);
+                }
+                g[i] = (a, 0);
+            }
         }
         ok
+    }
+}
+
+/// Quadros do cursor do outro PC [0] e do desenho do cursor daqui [1], e o que esta na tela.
+static ANIMS: std::sync::Mutex<[(cursor::Anim, usize); 2]> = std::sync::Mutex::new([(Vec::new(), 0), (Vec::new(), 0)]);
+const ANIM_TIMER: usize = 10;
+
+/// Proximo quadro de um cursor animado.
+unsafe fn anim_tick(h: HWND, i: usize) {
+    unsafe {
+        let w = st(|s| if i == 0 { s.overlay } else { s.main_ov });
+        let mut g = ANIMS.lock().unwrap();
+        let (a, k) = &mut g[i];
+        if a.len() < 2 {
+            return;
+        }
+        *k = (*k + 1) % a.len();
+        let (p, ms) = &a[*k];
+        SetTimer(Some(h), ANIM_TIMER + i, (*ms).max(10), None);
+        if IsWindowVisible(w).as_bool() {
+            put_layered(w, p.w, p.h, &p.px);
+        }
     }
 }
 
