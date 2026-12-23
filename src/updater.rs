@@ -3,8 +3,20 @@
 // nas notas do release e troca o executavel atual pelo novo.
 
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
 use windows::Win32::Networking::WinHttp::*;
+#[cfg(windows)]
 use windows::core::{HSTRING, PCWSTR, w};
+
+/// Nome do arquivo no release e a linha do SHA256 nas notas, por sistema.
+#[cfg(windows)]
+const ASSET: &str = "horus-control.exe";
+#[cfg(windows)]
+const SHA_TAG: &str = "SHA256: ";
+#[cfg(not(windows))]
+const ASSET: &str = "horus-control-linux";
+#[cfg(not(windows))]
+const SHA_TAG: &str = "SHA256 (Linux): ";
 
 const REPO: &str = "brendoribeiron-ctrl/horus-control";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -16,7 +28,29 @@ pub struct Release {
     sha256: String,
 }
 
+/// GET por HTTPS com o curl ou o wget do Linux (um dos dois vem em toda distribuicao comum).
+#[cfg(not(windows))]
+fn http_get(url: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") {
+        return Err("endereco precisa ser https".into());
+    }
+    let tries: [(&str, Vec<&str>); 2] = [
+        ("curl", vec!["-fsSL", "--proto", "=https", "-H", "Accept: application/vnd.github+json", "-A", "horus-control-updater", url]),
+        ("wget", vec!["-q", "-O", "-", "--header", "Accept: application/vnd.github+json", "-U", "horus-control-updater", url]),
+    ];
+    let mut last = String::from("nem curl nem wget instalados (sudo apt install curl)");
+    for (prog, args) in tries {
+        match std::process::Command::new(prog).args(&args).output() {
+            Ok(o) if o.status.success() => return Ok(o.stdout),
+            Ok(o) => last = format!("{prog} falhou: {}", String::from_utf8_lossy(&o.stderr).trim()),
+            Err(_) => continue,
+        }
+    }
+    Err(last)
+}
+
 /// GET por HTTPS com o WinHTTP do proprio Windows (segue redirecionamentos).
+#[cfg(windows)]
 fn http_get(url: &str) -> Result<Vec<u8>, String> {
     let rest = url.strip_prefix("https://").ok_or("endereco precisa ser https")?;
     let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
@@ -104,17 +138,17 @@ pub fn check() -> Result<Option<Release>, String> {
     let mut at = 0;
     let mut url = None;
     while let Some((u, end)) = json_str(&json, "browser_download_url", at) {
-        if u.ends_with("/horus-control.exe") && u.starts_with(&format!("https://github.com/{REPO}/releases/download/")) {
+        if u.ends_with(&format!("/{ASSET}")) && u.starts_with(&format!("https://github.com/{REPO}/releases/download/")) {
             url = Some(u);
             break;
         }
         at = end;
     }
-    let url = url.ok_or("o release nao tem o horus-control.exe anexado")?;
+    let url = url.ok_or_else(|| format!("o release nao tem o {ASSET} anexado"))?;
     // o SHA256 publicado nas notas do release
     let sha256 = json
-        .match_indices("SHA256: ")
-        .filter_map(|(i, _)| json.get(i + 8..i + 72))
+        .match_indices(SHA_TAG)
+        .filter_map(|(i, _)| json.get(i + SHA_TAG.len()..i + SHA_TAG.len() + 64))
         .find(|h| h.chars().all(|c| c.is_ascii_hexdigit()))
         .map(|h| h.to_ascii_lowercase())
         .ok_or("as notas do release nao trazem o SHA256 para conferir o arquivo")?;
@@ -139,12 +173,18 @@ pub fn install(r: &Release) -> Result<std::path::PathBuf, String> {
     if got != r.sha256 {
         return Err(format!("o arquivo baixado nao confere com o SHA256 do release (esperado {}, veio {got}). Nada foi trocado.", r.sha256));
     }
-    if data.len() < 2 || &data[..2] != b"MZ" {
+    let magic: &[u8] = if cfg!(windows) { b"MZ" } else { b"\x7fELF" };
+    if !data.starts_with(magic) {
         return Err("o arquivo baixado nao e um executavel. Nada foi trocado.".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let new = exe.with_extension("exe.new");
     std::fs::write(&new, &data).map_err(|e| format!("nao consegui gravar o arquivo novo: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755));
+    }
     let old = old_path().ok_or("caminho do executavel desconhecido")?;
     let _ = std::fs::remove_file(&old);
     // o Windows deixa renomear um exe em uso (mas nao sobrescrever)

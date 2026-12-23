@@ -15,6 +15,7 @@ const HK_ROWS = ["Voltar ao PC de origem", "Alternar entre os PCs", "Sair do pro
 
 let cfg, defaults, version = "", running = false, startedAt = 0, capture = null, upd = "idle";
 let myIp = null;      // IP deste PC na rede
+let linux = false;     // no Linux este PC so recebe (modo vai e volta)
 let own = [];            // monitores deste PC: [x, y, w, h]
 let fromNet = false;     // a lista do outro PC veio pela conexao
 let st = { kind: "idle", title: "Parado", detail: "Escolha o modo e clique em Iniciar." };
@@ -199,10 +200,10 @@ async function render() {
     const li = document.createElement("li");
     const b = document.createElement("button");
     b.className = i === m ? "on" : "";
-    b.disabled = running;
+    b.disabled = running || (linux && i !== 0);
     b.innerHTML = `<span class="n">${String(i + 1).padStart(2, "0")}</span><span></span>`;
     b.lastChild.textContent = name;
-    b.title = MODES[i][1];
+    b.title = linux && i !== 0 ? "So no Windows por enquanto." : MODES[i][1];
     b.onclick = () => { cfg.mode = i; save(); render(); };
     li.appendChild(b);
     ul.appendChild(li);
@@ -213,16 +214,16 @@ async function render() {
   $("port").disabled = running || !net;
   $("pass").disabled = running || !net;
   $("ip-label").textContent = m === 2 ? "IP do outro PC" : m === 1 || !net ? "IP do outro PC (nao usado)" : "IP do outro PC (opcional)";
-  $("conn-note").textContent = !net ? "Este modo nao usa rede." : m === 2 ? "Use o IP que aparece no topo da tela do outro PC." : "Um PC sem IP espera; o outro usa o IP dele (no topo da tela).";
+  $("conn-note").textContent = !net ? "Este modo nao usa rede." : m === 2 ? "Use o IP do topo da tela do outro PC." : "Ou clique em Conectar no Status.";
 
   $("c-mon").classList.toggle("off", m !== 0);
   $("mon-add").disabled = fromNet;
   $("mon-del").disabled = fromNet || remoteList().length < 2;
   drawMonitors();
 
-  $("o-two").classList.toggle("off", m !== 0 || running);
+  $("o-two").classList.toggle("off", m !== 0 || running || linux);
   $("two").checked = cfg.two;
-  $("o-direct").classList.toggle("off", m !== 0 || !cfg.two);
+  $("o-direct").classList.toggle("off", m !== 0 || !cfg.two || linux);
   $("direct").checked = cfg.direct;
   $("auto").checked = cfg.auto;
 
@@ -439,6 +440,26 @@ async function connectTo(p) {
   refreshPeers();
 }
 
+// ---------- Linux: permissao do mouse e do teclado virtuais (/dev/uinput)
+function setPerm(ok) {
+  const b = $("t-admin"), t = $("t-adm");
+  b.textContent = ok ? "OK" : "Falta";
+  t.classList.toggle("ip", !ok);
+  t.title = ok ? "Este PC pode receber o mouse e o teclado." : "Clique para liberar (pede a senha do Linux uma vez).";
+  $("admin-warn").hidden = ok;
+  t.onclick = ok ? null : async () => {
+    b.textContent = "...";
+    try {
+      await invoke("grant_input");
+      setPerm(true);
+      log("[ui] permissao do mouse e do teclado liberada", "me");
+    } catch (e) {
+      setPerm(false);
+      setStatus("err", "Permissao", String(e));
+    }
+  };
+}
+
 // ---------- ligacoes
 function bind() {
   $("ip").oninput = (e) => { cfg.ip = e.target.value; save(); };
@@ -453,10 +474,10 @@ function bind() {
       const where = await invoke("autostart", { on });
       cfg.auto = on;
       save();
-      if (on) log(`[ui] inicia com o Windows a partir de ${where}`, "me");
+      if (on) log(`[ui] inicia com o ${linux ? "Linux" : "Windows"} a partir de ${where}`, "me");
     } catch (err) {
       e.target.checked = !on;
-      setStatus("err", "Iniciar com o Windows falhou", String(err));
+      setStatus("err", "Iniciar com o " + (linux ? "Linux" : "Windows") + " falhou", String(err));
     }
   };
   $("mon-add").onclick = () => {
@@ -512,14 +533,24 @@ setInterval(async () => {
   version = init.version;
   running = init.running;
   own = await invoke("monitors");
-  $("t-admin").textContent = init.elevated ? "Sim" : "Nao";
+  linux = init.os === "linux";
+  if (linux) {
+    cfg.mode = 0; // os outros modos ainda sao so do Windows
+    $("t-admin-l").textContent = "Permissao";
+    $("auto-l").textContent = "Iniciar com o Linux";
+    $("auto-s").textContent = "Abre na bandeja ao entrar.";
+    $("admin-warn").textContent = "Sem permissao para o mouse e o teclado virtuais: clique em FALTA, no topo, e digite a senha do Linux (uma vez so).";
+    setPerm(init.elevated);
+  } else {
+    $("t-admin").textContent = init.elevated ? "Sim" : "Nao";
+  }
   refreshIp();
   refreshPeers();
   setInterval(refreshPeers, 2000);
   setInterval(refreshIp, 15000); // trocou de rede (Wi-Fi, cabo): atualiza
   $("t-sub").textContent = "v" + version;
   $("upd-text").textContent = "v" + version;
-  $("admin-warn").hidden = init.elevated;
+  if (!linux) $("admin-warn").hidden = init.elevated;
   $("ip").value = cfg.ip;
   $("port").value = cfg.port;
   $("pass").value = cfg.pass;

@@ -58,3 +58,48 @@ jobs:
           if ($body -match 'SHA256: [0-9a-fA-F]{64}') { $body = $body -replace 'SHA256: [0-9a-fA-F]{64}', "SHA256: $hash" } else { $body = "$body`n`nSHA256: $hash" }
           $body | Out-File -Encoding utf8 notes.md
           gh release edit $env:GITHUB_REF_NAME --notes-file notes.md
+
+  # Versao para Linux (Zorin OS / Ubuntu 22.04 ou mais novo). Compila no Ubuntu 22.04 para rodar
+  # nas distribuicoes baseadas nele e nas mais novas. Roda depois do Windows para os dois nao
+  # mexerem nas notas do release ao mesmo tempo.
+  linux:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Bibliotecas da interface (WebKitGTK) e da bandeja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev build-essential
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Compilar
+        run: cargo build --release --locked
+
+      - name: Testes
+        run: cargo test --release --locked
+
+      - name: Guardar o binario
+        uses: actions/upload-artifact@v5
+        with:
+          name: horus-control-linux
+          path: target/release/horus-control
+
+      - name: Anexar ao release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/horus-control horus-control-linux
+          hash=$(sha256sum horus-control-linux | cut -c1-64)
+          gh release upload "$GITHUB_REF_NAME" horus-control-linux --clobber
+          gh release view "$GITHUB_REF_NAME" --json body -q .body > notes.md
+          if grep -q 'SHA256 (Linux): ' notes.md; then
+            sed -i -E "s/SHA256 \(Linux\): [0-9a-fA-F]{64}/SHA256 (Linux): $hash/" notes.md
+          else
+            printf '\nSHA256 (Linux): %s\n' "$hash" >> notes.md
+          fi
+          gh release edit "$GITHUB_REF_NAME" --notes-file notes.md

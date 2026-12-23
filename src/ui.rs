@@ -3,13 +3,16 @@
 // mouse nem teclado: abre este mesmo executavel como motor (engine.rs), escondido, e mostra o que ele diz.
 
 use std::io::{BufRead, BufReader};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
+#[cfg(windows)]
 use windows::Win32::System::Registry::*;
+#[cfg(windows)]
 use windows::core::w;
 
 use crate::engine::{hk_name, Hk, DEFAULT_HK};
@@ -19,9 +22,12 @@ use crate::engine::{hk_name, Hk, DEFAULT_HK};
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static RELEASE: Mutex<Option<crate::updater::Release>> = Mutex::new(None);
+/// Linux sem a biblioteca da bandeja: o X da janela fecha o programa.
+static TRAYLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Poe o motor num Job Object do Windows: se a interface fechar de qualquer jeito (botao X,
 /// Gerenciador de Tarefas, queda), o Windows encerra o motor junto e nada fica em segundo plano.
+#[cfg(windows)]
 fn kill_with_us(child: &Child) {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -75,19 +81,32 @@ fn start_engine(mode: usize, ip: &str, port: &str, pass: &str, side: u8) -> Resu
         args.push(ip);
     }
     let exe = std::env::current_exe().map_err(|e| format!("Nao achei o proprio executavel: {e}"))?;
-    let mut child = Command::new(exe)
-        .args(&args)
-        .env("HORUS_PASSWORD", pass)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null())
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .spawn()
-        .map_err(|e| format!("Falha ao iniciar o motor: {e}"))?;
+    let mut cmd = Command::new(exe);
+    cmd.args(&args).env("HORUS_PASSWORD", pass).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    #[cfg(target_os = "linux")]
+    {
+        if mode != 0 {
+            return Err("No Linux so o modo Vai e volta funciona por enquanto (este PC recebe o mouse e o teclado do Windows).".into());
+        }
+        // o motor precisa dos monitores daqui (no Wayland so a interface consegue ve-los)
+        cmd.env("HORUS_MONITORS", monitors().iter().map(|m| format!("{},{},{},{}", m[0], m[1], m[2], m[3])).collect::<Vec<_>>().join(";"));
+        // se a interface fechar de qualquer jeito, o motor fecha junto
+        use std::os::unix::process::CommandExt as _;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Falha ao iniciar o motor: {e}"))?;
     let readers = [
         child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>),
         child.stderr.take().map(|e| Box::new(e) as Box<dyn std::io::Read + Send>),
     ];
+    #[cfg(windows)]
     kill_with_us(&child);
     *CHILD.lock().unwrap() = Some(child);
     for (i, r) in readers.into_iter().flatten().enumerate() {
@@ -112,9 +131,14 @@ fn start_engine(mode: usize, ip: &str, port: &str, pass: &str, side: u8) -> Resu
 
 // ---------------------------------------------------------------- configuracao
 
-fn config_path() -> std::path::PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    std::path::Path::new(&base).join("horus-control").join("config.ini")
+pub fn config_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    let base = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into()));
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(&std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(".config"));
+    base.join("horus-control").join("config.ini")
 }
 
 const HK_KEYS: [&str; 5] = ["hk_ret", "hk_switch", "hk_quit", "hk_send", "hk_hold"];
@@ -194,12 +218,14 @@ impl Cfg {
     }
 }
 
+#[cfg(windows)]
 /// Onde o programa fica instalado para iniciar com o Windows (pasta do usuario, como os apps comuns).
 pub fn installed_exe() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
     Some(std::path::Path::new(&base).join("Programs").join("Horus-control").join("horus-control.exe"))
 }
 
+#[cfg(windows)]
 /// Iniciar com o Windows do jeito padrao: copia o exe para %LOCALAPPDATA%\Programs\Horus-control
 /// e grava a chave Run do usuario. Abre sem pedir administrador (o atalho normal continua pedindo).
 pub fn set_autostart(on: bool) -> Result<(), String> {
@@ -247,6 +273,7 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     result
 }
 
+#[cfg(windows)]
 /// As versoes ate a 0.5.4 usavam uma tarefa agendada de administrador; se ela existir, sai.
 fn remove_old_task() {
     let mut k = HKEY::default();
@@ -264,6 +291,7 @@ fn remove_old_task() {
     }
 }
 
+#[cfg(windows)]
 /// O processo esta rodando como administrador? Sem isso o Windows barra o envio de mouse e
 /// teclado para janelas de administrador (Gerenciador de Tarefas, UAC...).
 pub fn is_elevated() -> bool {
@@ -283,6 +311,7 @@ pub fn is_elevated() -> bool {
     }
 }
 
+#[cfg(windows)]
 /// Reabre este executavel pedindo administrador (aviso do UAC). true = o pedido foi aceito
 /// e este processo deve fechar; false = o usuario recusou.
 pub fn relaunch_elevated() -> bool {
@@ -298,6 +327,7 @@ pub fn relaunch_elevated() -> bool {
     }
 }
 
+#[cfg(windows)]
 /// A interface precisa do runtime WebView2. Sem ele (comum em Windows enxuto), main.rs
 /// abre a janela nativa antiga em vez de falhar.
 pub fn webview2_ok() -> bool {
@@ -332,6 +362,94 @@ pub fn webview2_ok() -> bool {
 
 /// Nome de tecla do navegador (KeyboardEvent.code) para codigo virtual do Windows.
 /// `solo` aceita Ctrl/Alt/Shift da direita sozinhos (so para a tecla de segurar).
+#[cfg(target_os = "linux")]
+mod lin {
+    use std::path::{Path, PathBuf};
+
+    fn home() -> PathBuf {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()))
+    }
+
+    /// Copia instalada para iniciar junto com o Linux (pasta do usuario).
+    pub fn installed_exe() -> Option<PathBuf> {
+        Some(home().join(".local").join("bin").join("horus-control"))
+    }
+
+    fn autostart_file() -> PathBuf {
+        let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
+        cfg.join("autostart").join("horus-control.desktop")
+    }
+
+    /// Iniciar com o Linux: copia o programa para ~/.local/bin e cria o atalho em ~/.config/autostart
+    /// (tambem poe o Horus no menu de aplicativos).
+    pub fn set_autostart(on: bool) -> Result<(), String> {
+        let file = autostart_file();
+        if !on {
+            let _ = std::fs::remove_file(&file);
+            return Ok(());
+        }
+        let dest = installed_exe().ok_or("pasta do usuario desconhecida")?;
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        if me != dest {
+            if let Some(d) = dest.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("nao consegui criar {}: {e}", d.display()))?;
+            }
+            let tmp = dest.with_extension("new");
+            std::fs::copy(&me, &tmp).map_err(|e| format!("nao consegui copiar o programa para {}: {e}", dest.display()))?;
+            std::fs::rename(&tmp, &dest).map_err(|e| format!("nao consegui instalar em {}: {e}", dest.display()))?;
+        }
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Horus-control\nComment=Teclado, mouse e area de transferencia entre PCs\nExec=\"{}\" --autostart\nIcon=horus-control\nTerminal=false\nCategories=Utility;Network;\nX-GNOME-Autostart-enabled=true\n",
+            dest.display()
+        );
+        if let Some(d) = file.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&file, &entry).map_err(|e| format!("nao consegui gravar {}: {e}", file.display()))?;
+        // atalho no menu de aplicativos, com o icone
+        let apps = home().join(".local/share/applications");
+        let icons = home().join(".local/share/icons/hicolor/64x64/apps");
+        if std::fs::create_dir_all(&apps).is_ok() {
+            let _ = std::fs::write(apps.join("horus-control.desktop"), entry.replace(" --autostart", ""));
+        }
+        if std::fs::create_dir_all(&icons).is_ok() {
+            let _ = std::fs::write(icons.join("horus-control.png"), include_bytes!("../ui/horus.png"));
+        }
+        Ok(())
+    }
+
+    /// Regra que libera o /dev/uinput para quem esta usando o PC (igual a da Steam para controles).
+    const RULE: &str = "KERNEL==\"uinput\", SUBSYSTEM==\"misc\", TAG+=\"uaccess\", OPTIONS+=\"static_node=uinput\"";
+
+    /// Pede a senha do Linux (janela do sistema) e libera o mouse e o teclado virtuais.
+    pub fn grant_input() -> Result<(), String> {
+        let script = format!(
+            "set -e; printf '%s\\n' '{RULE}' > /etc/udev/rules.d/60-horus-control.rules; echo uinput > /etc/modules-load.d/horus-control.conf; modprobe uinput || true; udevadm control --reload-rules; udevadm trigger --name-match=uinput --action=change || udevadm trigger; sleep 1"
+        );
+        let st = std::process::Command::new("pkexec")
+            .args(["sh", "-c", &script])
+            .status()
+            .map_err(|e| format!("nao achei o pkexec para pedir a senha ({e}). No terminal: sudo sh -c \"{}\"", script.replace('"', "\\\"")))?;
+        if !st.success() {
+            return Err("A permissao nao foi dada (senha cancelada ou recusada).".into());
+        }
+        if crate::engine::input_ok() {
+            Ok(())
+        } else {
+            Err("Regra instalada, mas o Linux so aplica no proximo login: saia da sessao e entre de novo (ou reinicie).".into())
+        }
+    }
+
+    /// A bandeja do Linux precisa da biblioteca AppIndicator; sem ela a janela fecha de verdade no X.
+    pub fn tray_ok() -> bool {
+        ["libayatana-appindicator3.so.1", "libappindicator3.so.1"].iter().any(|f| {
+            ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib/x86_64-linux-gnu"].iter().any(|d| Path::new(d).join(f).exists())
+        })
+    }
+}
+#[cfg(target_os = "linux")]
+pub use lin::*;
+
 fn code_to_vk(code: &str, solo: bool) -> Option<u32> {
     if let Some(l) = code.strip_prefix("Key") {
         return l.bytes().next().filter(|b| b.is_ascii_uppercase()).map(|b| b as u32);
@@ -437,6 +555,7 @@ struct Init {
     cfg: CfgDto,
     defaults: Vec<HkDto>,
     version: &'static str,
+    os: &'static str,
     elevated: bool,
     autostarted: bool,
     running: bool,
@@ -450,7 +569,11 @@ fn init() -> Init {
         cfg: CfgDto::from_cfg(saved.as_ref().unwrap_or(&defaults)),
         defaults: DEFAULT_HK.iter().map(|h| HkDto { mods: h.mods, vk: h.vk }).collect(),
         version: crate::updater::VERSION,
+        os: if cfg!(windows) { "windows" } else { "linux" },
+        #[cfg(windows)]
         elevated: is_elevated(),
+        #[cfg(target_os = "linux")]
+        elevated: crate::engine::input_ok(),
         autostarted: saved.is_some() && std::env::args().any(|a| a == "--autostart"),
         running: CHILD.lock().unwrap().is_some(),
     }
@@ -473,11 +596,7 @@ fn local_ip() -> LocalIp {
         .map(|a| a.ip())
         .filter(|ip| ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified())
         .map(|ip| ip.to_string());
-    let mut all: Vec<String> = std::env::var("COMPUTERNAME")
-        .ok()
-        .and_then(|h| std::net::ToSocketAddrs::to_socket_addrs(&(h.as_str(), 0)).ok())
-        .map(|it| it.map(|a| a.ip()).filter(|ip| ip.is_ipv4() && !ip.is_loopback()).map(|ip| ip.to_string()).collect())
-        .unwrap_or_default();
+    let mut all: Vec<String> = crate::discovery::local_ipv4s().iter().map(|ip| ip.to_string()).collect();
     all.sort();
     all.dedup();
     LocalIp { main: main.or_else(|| all.first().cloned()), all }
@@ -506,7 +625,35 @@ fn peers() -> PeersDto {
 
 #[tauri::command]
 fn monitors() -> Vec<[i32; 4]> {
-    crate::engine::own_monitors()
+    #[cfg(windows)]
+    return crate::engine::own_monitors();
+    // Linux: pelo GTK, em pixels logicos (os mesmos do cursor; no Wayland com escala 125%,
+    // 200%... os pixels fisicos seriam outros)
+    #[cfg(not(windows))]
+    {
+        let list: Vec<[i32; 4]> = APP
+            .get()
+            .and_then(|a| a.available_monitors().ok())
+            .unwrap_or_default()
+            .iter()
+            .map(|m| {
+                let s = m.scale_factor().max(0.5);
+                let (p, z) = (m.position(), m.size());
+                [(p.x as f64 / s).round() as i32, (p.y as f64 / s).round() as i32, (z.width as f64 / s).round() as i32, (z.height as f64 / s).round() as i32]
+            })
+            .filter(|m| m[2] > 0 && m[3] > 0)
+            .collect();
+        if list.is_empty() { vec![[0, 0, 1920, 1080]] } else { list }
+    }
+}
+
+/// Linux: libera o mouse e o teclado virtuais (pede a senha uma vez).
+#[tauri::command]
+async fn grant_input() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    return tauri::async_runtime::spawn_blocking(lin::grant_input).await.map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "linux"))]
+    Err("so no Linux".into())
 }
 
 #[tauri::command]
@@ -606,7 +753,7 @@ pub fn run() {
     crate::engine::show_cursor();
     let hidden = std::env::args().any(|a| a == "--autostart") && config_path().exists();
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![init, local_ip, peers, monitors, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
+        .invoke_handler(tauri::generate_handler![init, local_ip, peers, monitors, grant_input, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
             crate::discovery::start(beacon_info);
@@ -625,6 +772,11 @@ pub fn run() {
             let quit = MenuItem::with_id(app, "quit", "Sair (encerrar)", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
             let (rgba, w, h) = tray_icon_image();
+            #[cfg(target_os = "linux")]
+            if !lin::tray_ok() {
+                TRAYLESS.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(());
+            }
             TrayIconBuilder::with_id("main")
                 .icon(tauri::image::Image::new_owned(rgba, w, h))
                 .tooltip("Horus-control")
@@ -645,6 +797,9 @@ pub fn run() {
         // X = continua na bandeja; o botao Sair encerra de vez
         .on_window_event(|w, e| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                if TRAYLESS.load(std::sync::atomic::Ordering::SeqCst) {
+                    quit_app(); // sem bandeja nao ha como reabrir: fecha de verdade
+                }
                 api.prevent_close();
                 let _ = w.hide();
             }

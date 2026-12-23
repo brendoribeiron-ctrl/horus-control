@@ -78,6 +78,32 @@ fecha o programa. `Ctrl+Alt+End` é a saída de emergência fixa.
 reconexão automática), envio em fila separada (rede lenta nunca trava mouse/teclado) e vigia que
 libera o mouse/teclado se o programa travar.
 
+## Linux (Zorin OS, Ubuntu e derivados)
+
+O PC com Linux **recebe** o mouse e o teclado do PC com Windows (modo Vai e volta), e a area de
+transferencia (texto e imagens) passa nos dois sentidos. Funciona no X11 e no Wayland.
+
+1. Baixe o `horus-control-linux` do release mais recente e de permissao de execucao:
+   `chmod +x horus-control-linux`, depois abra com `./horus-control-linux`.
+2. Na primeira vez, o topo da janela mostra **Permissao: FALTA**. Clique nele e digite a senha do
+   Linux: isso instala uma regra do udev (`/etc/udev/rules.d/60-horus-control.rules`) que libera o
+   `/dev/uinput` para quem esta usando o PC, o mesmo que a Steam faz para controles. Se continuar
+   faltando, saia da sessao e entre de novo.
+3. No Windows, use o modo Vai e volta e clique em **Conectar** no PC Linux que aparece no Status (ou
+   digite o IP que aparece no topo da janela do Linux).
+
+Como funciona: o mouse e o teclado entram pelo kernel (`/dev/uinput`), por isso funcionam no
+Wayland, onde programas comuns nao podem mover o cursor. O mouse do Horus e de posicao absoluta: o
+programa sabe sempre onde o cursor esta e devolve o controle ao Windows quando ele passa da borda. A
+area de transferencia passa pelo X11 (no Wayland, pelo XWayland que o GNOME ja traz).
+
+Precisa das bibliotecas `libwebkit2gtk-4.1-0` e `libayatana-appindicator3-1` (o Zorin ja vem com
+elas; se faltar: `sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1`).
+
+Ainda nao: mandar o mouse do Linux para o Windows, copiar arquivos entre os dois e os modos 02 a 05.
+Enquanto o Windows controla o Linux, o mouse fisico do Linux faz o cursor pular de volta ao ponto
+onde o Windows o deixou.
+
 ## Compilar
 
 Precisa do Rust e do Visual Studio Build Tools (workload C++).

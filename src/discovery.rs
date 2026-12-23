@@ -78,7 +78,10 @@ pub fn listening() -> bool {
 }
 
 fn computer_name() -> String {
+    #[cfg(windows)]
     let n = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+    #[cfg(not(windows))]
+    let n = std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "PC".into());
     clean(&n, 40)
 }
 
@@ -115,7 +118,34 @@ fn targets() -> Vec<SocketAddr> {
     v
 }
 
-fn local_ipv4s() -> Vec<Ipv4Addr> {
+/// IPv4 das placas de rede deste PC (sem loopback e sem 169.254).
+#[cfg(target_os = "linux")]
+pub fn local_ipv4s() -> Vec<Ipv4Addr> {
+    let mut v = Vec::new();
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) != 0 {
+            return v;
+        }
+        let mut p = list;
+        while !p.is_null() {
+            let a = (*p).ifa_addr;
+            if !a.is_null() && (*a).sa_family as i32 == libc::AF_INET {
+                let sin = &*(a as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if !ip.is_loopback() && !ip.is_link_local() && !v.contains(&ip) {
+                    v.push(ip);
+                }
+            }
+            p = (*p).ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    v
+}
+
+#[cfg(windows)]
+pub fn local_ipv4s() -> Vec<Ipv4Addr> {
     std::env::var("COMPUTERNAME")
         .ok()
         .and_then(|h| std::net::ToSocketAddrs::to_socket_addrs(&(h.as_str(), 0)).ok())

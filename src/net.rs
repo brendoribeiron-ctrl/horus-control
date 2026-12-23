@@ -182,10 +182,12 @@ static CONN_ID: AtomicU64 = AtomicU64::new(0);
 /// bytes ja entregues a fila de envio e ainda nao escritos na rede (controle de fluxo dos arquivos)
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn pending_bytes() -> usize {
     PENDING.load(Ordering::Relaxed)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn conn_id() -> u64 {
     CONN_ID.load(Ordering::SeqCst)
 }

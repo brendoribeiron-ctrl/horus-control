@@ -26,6 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 
+use crate::geom::*;
+pub use crate::keys::{hk_name, Hk, DEFAULT_HK};
 use crate::net;
 use crate::net::Msg;
 
@@ -46,15 +48,6 @@ enum Mode { Local, Send, Recv, Link, Dual }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ctl { Local, Remote, Controlled }
-
-#[derive(Clone, Copy, PartialEq)]
-enum Side { Left, Right, Top, Bottom }
-
-impl Side {
-    fn id(self) -> u8 { match self { Side::Left => 0, Side::Right => 1, Side::Top => 2, Side::Bottom => 3 } }
-    fn flip(self) -> Side { match self { Side::Left => Side::Right, Side::Right => Side::Left, Side::Top => Side::Bottom, Side::Bottom => Side::Top } }
-    fn opposite_id(self) -> u8 { match self { Side::Left => 1, Side::Right => 0, Side::Top => 3, Side::Bottom => 2 } }
-}
 
 struct State {
     mode: Mode,
@@ -107,21 +100,6 @@ struct State {
     red_queue: Vec<(u32, u16, (i32, i32))>,  // cliques do vermelho enquanto o seu mouse segura: (botoes, dado, onde)
 }
 
-/// Atalho: mods = 1 shift, 2 ctrl, 4 alt (mesmo formato do controle de atalho do Windows).
-#[derive(Clone, Copy, PartialEq)]
-pub struct Hk {
-    pub mods: u32,
-    pub vk: u32,
-}
-
-/// Padroes: voltar = Ctrl+Alt+Pause, alternar = Ctrl+Alt+Insert, sair = Ctrl+Alt+Q, enviar = Ctrl+Alt+M.
-pub const DEFAULT_HK: [Hk; 5] = [
-    Hk { mods: 6, vk: 0x13 },
-    Hk { mods: 6, vk: 0x2D },
-    Hk { mods: 6, vk: 0x51 },
-    Hk { mods: 6, vk: 0x4D },
-    Hk { mods: 0, vk: 0x91 }, // segurar: Scroll Lock
-];
 const HK_KEYS: [&str; 5] = ["hk_ret", "hk_switch", "hk_quit", "hk_send", "hk_hold"];
 
 fn config_file() -> std::path::PathBuf {
@@ -198,36 +176,6 @@ fn load_hotkeys() -> [Hk; 5] {
         }
     }
     hk
-}
-
-pub fn hk_name(h: Hk) -> String {
-    let mut s = String::new();
-    if h.mods & 2 != 0 { s += "Ctrl+"; }
-    if h.mods & 4 != 0 { s += "Alt+"; }
-    if h.mods & 1 != 0 { s += "Shift+"; }
-    let key = match h.vk {
-        0x13 => "Pause".to_string(),
-        0x03 => "Break".to_string(),
-        0x23 => "End".to_string(),
-        0x24 => "Home".to_string(),
-        0x2D => "Insert".to_string(),
-        0x2E => "Delete".to_string(),
-        0x21 => "PageUp".to_string(),
-        0x22 => "PageDown".to_string(),
-        0x25 => "Esquerda".to_string(),
-        0x26 => "Cima".to_string(),
-        0x27 => "Direita".to_string(),
-        0x28 => "Baixo".to_string(),
-        0x20 => "Espaco".to_string(),
-        0x91 => "ScrollLock".to_string(),
-        0xA0 | 0xA1 => "Shift direito".to_string(),
-        0xA2 | 0xA3 => "Ctrl direito".to_string(),
-        0xA4 | 0xA5 => "Alt direito".to_string(),
-        0x70..=0x87 => format!("F{}", h.vk - 0x6F),
-        0x30..=0x39 | 0x41..=0x5A => (h.vk as u8 as char).to_string(),
-        v => format!("tecla {v:#x}"),
-    };
-    s + &key
 }
 
 fn to_mod(m: u32) -> HOT_KEY_MODIFIERS {
@@ -632,16 +580,6 @@ pub fn show_cursor() {
 
 // ---------------------------------------------------------------- monitores dos dois PCs
 
-/// Retangulo [esq, topo, dir, baixo) (direita e baixo exclusivos).
-#[derive(Clone, Copy)]
-struct Rc { l: i32, t: i32, r: i32, b: i32 }
-
-impl Rc {
-    fn has(&self, x: i32, y: i32) -> bool { x >= self.l && x < self.r && y >= self.t && y < self.b }
-    fn clamp(&self, x: i32, y: i32) -> (i32, i32) { (x.clamp(self.l, self.r - 1), y.clamp(self.t, self.b - 1)) }
-    fn of(m: [i32; 4]) -> Rc { Rc { l: m[0], t: m[1], r: m[0] + m[2], b: m[1] + m[3] } }
-}
-
 /// Monitores deste PC, como o Windows os arruma.
 pub fn own_monitors() -> Vec<[i32; 4]> {
     unsafe extern "system" fn cb(_m: HMONITOR, _dc: HDC, r: *mut RECT, data: LPARAM) -> BOOL {
@@ -682,32 +620,6 @@ fn remote_rects() -> Vec<Rc> {
     mons.iter().map(|m| Rc::of([m[0] + ox, m[1] + oy, m[2], m[3]])).collect()
 }
 
-fn bbox(list: &[[i32; 4]]) -> Rc {
-    let mut b = Rc { l: i32::MAX, t: i32::MAX, r: i32::MIN, b: i32::MIN };
-    for m in list {
-        let r = Rc::of(*m);
-        b = Rc { l: b.l.min(r.l), t: b.t.min(r.t), r: b.r.max(r.r), b: b.b.max(r.b) };
-    }
-    b
-}
-
-/// Arrumacao padrao: o bloco do outro PC encostado no lado escolhido, alinhado pelo topo/esquerda.
-fn auto_layout(own: &[[i32; 4]], remote: &[[i32; 4]], side: Side) -> (i32, i32) {
-    let (o, r) = (bbox(own), bbox(remote));
-    match side {
-        Side::Right => (o.r - r.l, o.t - r.t),
-        Side::Left => (o.l - r.r, o.t - r.t),
-        Side::Top => (o.l - r.l, o.t - r.b),
-        Side::Bottom => (o.l - r.l, o.b - r.t),
-    }
-}
-
-enum Route {
-    Stay,
-    Here(i32, i32),  // continua neste PC, neste ponto
-    There(i32, i32), // vai para o outro PC, neste ponto (coordenadas dele)
-}
-
 /// O cursor em p empurrou para (p + d) e saiu dos monitores daqui. Para onde ele vai?
 /// 1) se cair num monitor do outro PC, vai para la, no ponto exato;
 /// 2) se sair pela ponta do conjunto todo (no eixo em que o outro PC esta), da a volta
@@ -721,124 +633,6 @@ fn route(p: POINT, dx: i32, dy: i32) -> Route {
         if mons.is_empty() { let r = remote_rects()[0]; (r.l, r.t) } else { auto_layout(&own_monitors(), &mons, side) }
     });
     route_in(&own, &remote, off, (p.x, p.y), dx, dy)
-}
-
-/// A conta da passagem, sem tocar no Windows (para dar para testar).
-/// own e remote nas coordenadas daqui; off = origem do outro PC nas coordenadas daqui.
-fn route_in(own: &[Rc], remote: &[Rc], off: (i32, i32), p: (i32, i32), dx: i32, dy: i32) -> Route {
-    let (ox, oy) = off;
-    let q = (p.0 + dx, p.1 + dy);
-    if own.iter().any(|r| r.has(q.0, q.1)) {
-        return Route::Here(q.0, q.1);
-    }
-    if let Some(r) = remote.iter().find(|r| r.has(q.0, q.1)) {
-        let (x, y) = r.clamp(q.0, q.1);
-        return Route::There(x - ox, y - oy);
-    }
-    // Ciclo sem fim: so da a volta saindo pela ponta do conjunto inteiro (os monitores dos
-    // dois PCs). Uma borda sem vizinho no meio do conjunto (monitores em alturas diferentes)
-    // segura o cursor, como no Windows.
-    let all: Vec<(Rc, bool)> = own.iter().map(|r| (*r, false)).chain(remote.iter().map(|r| (*r, true))).collect();
-    let ab = Rc {
-        l: all.iter().map(|(r, _)| r.l).min().unwrap_or(0),
-        t: all.iter().map(|(r, _)| r.t).min().unwrap_or(0),
-        r: all.iter().map(|(r, _)| r.r).max().unwrap_or(0),
-        b: all.iter().map(|(r, _)| r.b).max().unwrap_or(0),
-    };
-    let to_box = |v: &[Rc]| bbox(&v.iter().map(|r| [r.l, r.t, r.r - r.l, r.b - r.t]).collect::<Vec<_>>());
-    let (a, b) = (to_box(own), to_box(remote));
-    let horizontal = ((a.l + a.r) - (b.l + b.r)).abs() >= ((a.t + a.b) - (b.t + b.b)).abs();
-    let pick = |hit: Option<&(Rc, bool)>, x: i32, y: i32| -> Route {
-        match hit {
-            // dar a volta para o mesmo monitor seria so pular de um lado para o outro dele
-            Some((r, false)) if r.has(p.0, p.1) => Route::Stay,
-            Some((r, far)) => {
-                let (x, y) = r.clamp(x, y);
-                if *far { Route::There(x - ox, y - oy) } else { Route::Here(x, y) }
-            }
-            None => Route::Stay,
-        }
-    };
-    if horizontal && dx != 0 && (q.0 < ab.l || q.0 >= ab.r) && (q.1 >= ab.t && q.1 < ab.b) {
-        let y = p.1;
-        let row = |r: &Rc| y >= r.t && y < r.b;
-        let hit = if dx > 0 {
-            all.iter().filter(|(r, _)| row(r)).min_by_key(|(r, _)| r.l)
-        } else {
-            all.iter().filter(|(r, _)| row(r)).max_by_key(|(r, _)| r.r)
-        };
-        return pick(hit, if dx > 0 { i32::MIN } else { i32::MAX }, y);
-    }
-    if !horizontal && dy != 0 && (q.1 < ab.t || q.1 >= ab.b) && (q.0 >= ab.l && q.0 < ab.r) {
-        let x = p.0;
-        let col = |r: &Rc| x >= r.l && x < r.r;
-        let hit = if dy > 0 {
-            all.iter().filter(|(r, _)| col(r)).min_by_key(|(r, _)| r.t)
-        } else {
-            all.iter().filter(|(r, _)| col(r)).max_by_key(|(r, _)| r.b)
-        };
-        return pick(hit, x, if dy > 0 { i32::MIN } else { i32::MAX });
-    }
-    Route::Stay
-}
-
-#[cfg(test)]
-mod route_tests {
-    use super::*;
-    fn rc(l: i32, t: i32, w: i32, h: i32) -> Rc { Rc::of([l, t, w, h]) }
-    fn there(r: Route) -> bool { matches!(r, Route::There(..)) }
-    fn stay(r: Route) -> bool { matches!(r, Route::Stay) }
-
-    // este PC: um 1920x1080; outro PC a direita, 1920x1080 lado a lado
-    #[test]
-    fn lado_a_lado() {
-        let own = [rc(0, 0, 1920, 1080)];
-        let rem = [rc(1920, 0, 1920, 1080)];
-        let off = (1920, 0);
-        assert!(there(route_in(&own, &rem, off, (1919, 500), 3, 0)));
-        assert!(stay(route_in(&own, &rem, off, (500, 0), 2, -4)), "topo nao troca");
-        assert!(stay(route_in(&own, &rem, off, (500, 1079), 2, 4)), "base nao troca");
-        assert!(stay(route_in(&own, &rem, off, (1919, 0), 3, -3)), "canto de cima nao troca");
-        // ciclo: saindo pela esquerda entra pela direita do outro PC
-        assert!(matches!(route_in(&own, &rem, off, (0, 500), -3, 0), Route::There(1919, 500)));
-    }
-
-    // outro PC mais alto e mais acima (o caso do bug: parte de cima sem vizinho)
-    #[test]
-    fn alturas_diferentes() {
-        let own = [rc(0, 0, 1920, 1080)];
-        let rem = [rc(1920, -300, 2560, 1440)];
-        let off = (1920, -300);
-        // daqui, subir pelo topo nao troca
-        assert!(stay(route_in(&own, &rem, off, (1800, 0), 3, -5)));
-        // passando pela borda comum vai para o outro PC
-        assert!(matches!(route_in(&own, &rem, off, (1919, 100), 3, 0), Route::There(2, 400)));
-        // outro PC visto de la: este PC a esquerda, em y 300..1380
-        let own2 = [rc(0, 0, 2560, 1440)];
-        let rem2 = [rc(-1920, 300, 1920, 1080)];
-        let off2 = (-1920, 300);
-        assert!(stay(route_in(&own2, &rem2, off2, (0, 100), -3, 0)), "acima da borda comum segura");
-        assert!(there(route_in(&own2, &rem2, off2, (0, 500), -3, 0)));
-    }
-
-    // dois monitores aqui em alturas diferentes + outro PC a direita
-    #[test]
-    fn monitores_desalinhados() {
-        let own = [rc(0, 0, 1920, 1080), rc(1920, -200, 1920, 1080)];
-        let rem = [rc(3840, -200, 1920, 1080)];
-        let off = (3840, -200);
-        // no 2o monitor, parte de cima (y < 0), indo para a esquerda: nao ha monitor la, segura
-        assert!(stay(route_in(&own, &rem, off, (1920, -100), -3, 0)));
-        // no 1o monitor, parte de baixo (y > 880), indo para a direita: segura
-        assert!(stay(route_in(&own, &rem, off, (1919, 1000), 3, 0)));
-        // entre os dois monitores deste PC, onde encostam: passa aqui mesmo
-        assert!(matches!(route_in(&own, &rem, off, (1919, 500), 3, 0), Route::Here(1922, 500)));
-        // borda direita do 2o monitor: vai para o outro PC
-        assert!(there(route_in(&own, &rem, off, (3839, 0), 3, 0)));
-        // ciclo pela esquerda, na altura do 1o monitor: so ha o outro PC se a altura bater
-        assert!(there(route_in(&own, &rem, off, (0, 500), -3, 0)));
-        assert!(stay(route_in(&own, &rem, off, (0, 1000), -3, 0)), "sem monitor do outro PC nessa altura");
-    }
 }
 
 /// Ponto valido mais perto de q, sem sair do monitor onde p esta (bordas internas sem vizinho).

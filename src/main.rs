@@ -5,18 +5,58 @@
 //                      chama o proprio executavel assim, escondido.
 #![windows_subsystem = "windows"]
 
+mod dib;
 mod discovery;
+#[cfg(windows)]
 mod engine;
+#[cfg(target_os = "linux")]
+#[path = "engine_linux.rs"]
+mod engine;
+mod geom;
+#[cfg(windows)]
 mod gui;
+mod keys;
 mod net;
 mod ui;
 mod updater;
 
+#[cfg(windows)]
 use windows::Win32::Foundation::*;
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::*;
+#[cfg(windows)]
 use windows::Win32::System::Console::*;
+#[cfg(windows)]
 use windows::core::*;
 
+/// Linux: interface, atualizacao ou motor (o mesmo arquivo, como no Windows).
+#[cfg(target_os = "linux")]
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        None | Some("--autostart") | Some("--no-elevate") => {
+            // WebKitGTK com placa de video da NVIDIA no Wayland as vezes abre a janela em branco
+            if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+                unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+            }
+            ui::run();
+        }
+        Some("update") => match updater::check() {
+            Ok(None) => println!("Ja esta na versao mais recente ({}).", updater::VERSION),
+            Ok(Some(r)) => match updater::install(&r) {
+                Ok(p) => println!("Atualizado para {}: {}", r.tag, p.display()),
+                Err(e) => println!("[erro] {e}"),
+            },
+            Err(e) => println!("[erro] {e}"),
+        },
+        Some(_) => {
+            if let Err(e) = engine::engine_main() {
+                println!("[erro] {e}");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn main() -> Result<()> {
     let first = std::env::args().nth(1);
     match first.as_deref() {
@@ -56,6 +96,7 @@ fn main() -> Result<()> {
     }
 }
 
+#[cfg(windows)]
 /// Como o executavel e "windows", ele nao tem console. Se foi aberto de um
 /// terminal (sem saida redirecionada), ligamos a saida ao console do terminal.
 fn attach_console() {
