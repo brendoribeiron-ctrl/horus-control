@@ -11,9 +11,15 @@ const MODES = [
   ["2 mouses neste PC", "Dois mouses ligados a este PC, cada um com seu cursor. Nao usa rede."],
   ["2 cursores nos 2 PCs", "Cada PC mostra o cursor do outro. Segure uma tecla para o seu mouse mexer o cursor do outro."],
 ];
-const HK_ROWS = ["Voltar ao PC de origem", "Alternar entre os PCs", "Sair do programa", "Ligar/desligar envio (enviar mouse 2)", "Segurar: mexer o cursor do outro"];
+const HK_ROWS = ["Voltar ao PC de origem", "Alternar entre os PCs", "Sair do programa", "Ligar/desligar envio (enviar mouse 2)", "Segurar: mexer o cursor do outro", "Travar a borda"];
+const HK_ORDER = [0, 1, 5, 2, 3, 4]; // ordem na tela
 
 let cfg, defaults, version = "", running = false, startedAt = 0, capture = null, upd = "idle";
+let myName = "";       // nome deste PC na rede
+let locked = false;    // borda travada (quem sabe e o motor)
+let linked = false;    // pareado com o outro PC agora
+let follow = false;    // volta sozinho ao ultimo PC enquanto nao houver conexao
+let downAt = 0;        // desde quando esta sem conexao
 let myIp = null;      // IP deste PC na rede
 let linux = false;     // no Linux este PC so recebe (modo vai e volta)
 let own = [];            // monitores deste PC: [x, y, w, h]
@@ -145,15 +151,16 @@ function drawMonitors(dragOff) {
   mk("text", { class: "group", x: bo.l, y: gy(bo, remAbove), "font-size": fs * 0.75 }).textContent = "ESTE PC";
   mk("text", { class: "group", x: br.l, y: gy(br, remBelow), "font-size": fs * 0.75 }).textContent = fromNet ? "OUTRO PC" : "OUTRO PC (estimado)";
 
-  // pontes: onde as bordas se encostam, o cursor passa
+  // pontes: onde as bordas se encostam, o cursor passa (tracejada = travada)
+  const bridge = "bridge" + (locked ? " locked" : "");
   for (const a of own.map(R)) for (const b of rem.map(R)) {
     if (a.r === b.l || a.l === b.r) {
       const x = a.r === b.l ? a.r : a.l, t = Math.max(a.t, b.t), bt = Math.min(a.b, b.b);
-      if (bt > t) mk("line", { class: "bridge", x1: x, y1: t, x2: x, y2: bt });
+      if (bt > t) mk("line", { class: bridge, x1: x, y1: t, x2: x, y2: bt });
     }
     if (a.b === b.t || a.t === b.b) {
       const y = a.b === b.t ? a.b : a.t, l = Math.max(a.l, b.l), r = Math.min(a.r, b.r);
-      if (r > l) mk("line", { class: "bridge", x1: l, y1: y, x2: r, y2: y });
+      if (r > l) mk("line", { class: bridge, x1: l, y1: y, x2: r, y2: y });
     }
   }
 
@@ -226,6 +233,10 @@ async function render() {
   $("o-direct").classList.toggle("off", m !== 0 || !cfg.two || linux);
   $("direct").checked = cfg.direct;
   $("auto").checked = cfg.auto;
+  $("recon").checked = cfg.reconnect;
+  $("recon-s").textContent = lastName() ? "Ao abrir, volta ao " + lastName() + "." : "Ao abrir, volta ao ultimo PC.";
+  $("o-full").classList.toggle("off", m !== 0 || linux);
+  $("lockfull").checked = cfg.lock_full;
 
   // os nomes vem antes: dois desenhos ao mesmo tempo misturariam as linhas
   const turn = ++drawTurn;
@@ -233,7 +244,11 @@ async function render() {
   if (turn !== drawTurn) return;
   const hks = $("hks");
   hks.replaceChildren();
-  for (let i = 0; i < 5; i++) {
+  const note = $("mon-note");
+  note.classList.toggle("locked", locked);
+  note.textContent = locked ? `Borda travada: o cursor nao troca de PC. ${linux ? "Destrave pelo atalho no outro PC." : names[5] + " destrava."}`
+    : "Arraste os monitores azuis para onde o outro PC fica na sua mesa. O cursor passa onde as bordas se encostam.";
+  for (const i of HK_ORDER) {
     const row = document.createElement("div");
     row.className = "hk";
     const label = document.createElement("small");
@@ -241,7 +256,7 @@ async function render() {
     const b = document.createElement("button");
     b.className = capture === i ? "listen" : "";
     b.textContent = capture === i ? "Aperte a tecla..." : names[i];
-    b.onclick = () => { capture = i; hint(""); render().then(() => hks.children[i].lastChild.focus()); };
+    b.onclick = () => { capture = i; hint(""); render().then(() => hks.children[HK_ORDER.indexOf(i)].lastChild.focus()); };
     // so vale sair do botao que ainda esta na tela (redesenhar tambem tira o foco)
     b.onblur = () => { if (capture === i && b.isConnected && b.className === "listen") { capture = null; render(); } };
     b.onkeydown = (e) => onKey(e, i);
@@ -277,7 +292,13 @@ async function onKey(e, i) {
 }
 
 // ---------- acoes
-async function begin() {
+const lastName = () => (cfg.last && cfg.last !== "?" ? cfg.last : "");
+
+// auto = o proprio Horus iniciou (abriu com "Conectar sozinho" ou com o Windows)
+async function begin(auto) {
+  follow = auto === true && cfg.reconnect;
+  linked = locked = false;
+  downAt = Date.now();
   try {
     await invoke("start", { cfg });
   } catch (e) {
@@ -286,9 +307,10 @@ async function begin() {
   }
   running = true;
   startedAt = Date.now();
+  const other = `Conecta assim que ${lastName() || "o outro PC"} abrir o Horus.`;
   const wait = cfg.mode === 3 ? ["Escolha o mouse 2", "Aperte o botao do meio no mouse que sera o mouse 2."]
-    : cfg.mode === 1 || ((cfg.mode === 0 || cfg.mode === 4) && !cfg.ip.trim()) ? ["Aguardando", "O outro PC ainda nao conectou."]
-    : ["Conectando", "Procurando o outro PC..."];
+    : cfg.mode === 1 || ((cfg.mode === 0 || cfg.mode === 4) && !cfg.ip.trim()) ? ["Aguardando", follow ? other : "O outro PC ainda nao conectou."]
+    : ["Conectando", follow ? other : "Procurando o outro PC..."];
   setStatus("wait", ...wait);
   log("[ui] iniciado", "me");
   if (!cfg.pass && cfg.mode !== 3) log("[ui] sem senha: so PCs da rede local conseguem conectar.", "me");
@@ -297,6 +319,7 @@ async function begin() {
 
 async function end() {
   await invoke("stop");
+  follow = linked = locked = false;
   running = false;
   startedAt = 0;
   setStatus("idle", "Parado", "Escolha o modo e clique em Iniciar.");
@@ -322,8 +345,20 @@ function onLine(line) {
     if (!isNaN(x) && !isNaN(y)) { cfg.layout = [x, y]; cfg.side = sideOf(cfg.layout); save(); view = null; render(); }
     return;
   }
+  if (line.startsWith("@lock ")) { locked = line.endsWith("1"); render(); return; }
+  if (line.startsWith("@peer ")) { cfg.last = line.slice(6).trim() || "?"; save(); render(); return; }
   log(line);
-  if (line.startsWith("[erro] ")) setStatus("err", "Falha", line.slice(7));
+  const who = lastName() || "o outro PC";
+  if (line.includes("pareado")) {
+    linked = true;
+    follow = cfg.reconnect;
+    cfg.last = "?"; // o nome vem logo depois (as versoes antigas nao mandam)
+    save();
+  } else if (line.includes("[rede] desconectado")) { linked = false; downAt = Date.now(); }
+  // esperando sozinho o outro PC abrir: ele nao responder ainda e normal, nao e falha
+  if (follow && !linked && /recusou a conexao|Sem resposta de|inalcancavel/.test(line)) setStatus("wait", "Procurando", `Conecta assim que ${who} abrir o Horus.`);
+  else if (follow && !linked && line.includes("aguardando conexao")) setStatus("wait", "Aguardando", `Conecta assim que ${who} abrir o Horus.`);
+  else if (line.startsWith("[erro] ")) setStatus("err", "Falha", line.slice(7));
   else if (line.includes("pareado")) setStatus("ok", "Conectado", "Pareado com o outro PC.");
   else if (line.startsWith("[aviso] Conectado, mas")) setStatus("wait", "Conectado com ressalva", "Conectado, mas" + line.slice(22));
   else if (line.includes("controlando o OUTRO PC")) setStatus("ctl", "No outro PC", "Para voltar: " + (line.split("Volte com: ")[1] || "Ctrl+Alt+End"));
@@ -434,6 +469,7 @@ async function refreshPeers() {
   let r;
   try { r = await invoke("peers"); } catch (e) { return; }
   peerList = r.list;
+  chase();
   const box = $("peers");
   // conectado: a lista some (nao precisa mais) e o status volta a ter o espaco todo
   const show = cfg.mode !== 3 && st.kind !== "ok" && st.kind !== "ctl";
@@ -478,6 +514,29 @@ async function refreshPeers() {
   }
 }
 
+// Conectar sozinho: acha o ultimo PC pelo nome, mesmo que o IP dele tenha mudado, e evita que os dois
+// fiquem so conectando (ou so esperando): o nome que vem antes no alfabeto espera, o outro conecta.
+let chasing = false;
+async function chase() {
+  if (chasing || !follow || !running || linked || !lastName() || Date.now() - downAt < 7000) return;
+  const p = peerList.find((x) => x.name === cfg.last);
+  if (!p || cfg.mode === 1 || cfg.mode === 3) return;
+  const both = cfg.mode !== 2, a = myName.toLowerCase(), b = p.name.toLowerCase();
+  const mine = cfg.ip.trim();
+  let ip = mine, port = cfg.port;
+  if (both && mine && p.state === "ativo" && a < b) ip = "";
+  else if (mine ? p.state === "esperando" && (mine !== p.ip || port !== p.port) : p.state === "esperando" && a > b) { ip = p.ip; port = p.port; }
+  if (ip === mine && port === cfg.port) return;
+  chasing = true;
+  cfg.ip = $("ip").value = ip;
+  cfg.port = $("port").value = port;
+  save();
+  log("[ui] " + (ip ? `${p.name} achado em ${ip}: conectando` : `${p.name} ja esta conectando neste PC: esperando por ele`), "me");
+  await end();
+  await begin(true);
+  chasing = false;
+}
+
 async function connectTo(p) {
   if (cfg.mode === 1 || cfg.mode === 3) cfg.mode = 0; // modos que conectam: vai e volta, enviar, 2 cursores
   cfg.ip = p.ip;
@@ -516,10 +575,12 @@ function bind() {
   bindRange();
   $("ip").oninput = (e) => { cfg.ip = e.target.value; save(); };
   $("port").oninput = (e) => { cfg.port = e.target.value.replace(/\D/g, "").slice(0, 5); e.target.value = cfg.port; save(); render(); };
-  $("pass").oninput = (e) => { cfg.pass = e.target.value; save(); };
+  $("pass").oninput = (e) => { cfg.pass = e.target.value; cfg.pass_lost = false; save(); };
   $("showpass").onclick = () => { const p = $("pass"); p.type = p.type === "password" ? "text" : "password"; $("showpass").textContent = p.type === "password" ? "Ver" : "Ocultar"; };
   $("two").onchange = (e) => { cfg.two = e.target.checked; save(); render(); };
   $("direct").onchange = (e) => { cfg.direct = e.target.checked; save(); };
+  $("recon").onchange = (e) => { cfg.reconnect = e.target.checked; follow = cfg.reconnect && linked; save(); };
+  $("lockfull").onchange = (e) => { cfg.lock_full = e.target.checked; save(); };
   $("auto").onchange = async (e) => {
     const on = e.target.checked;
     try {
@@ -548,7 +609,7 @@ function bind() {
   };
   $("mon-auto").onclick = () => { cfg.layout = null; cfg.side = 1; cfg.layout = autoLayout(1); saveLayout(); view = null; render(); };
   $("hk-reset").onclick = () => { cfg.hk = defaults.map((h) => ({ ...h })); hint(""); save(); render(); };
-  $("go").onclick = () => (running ? end() : begin());
+  $("go").onclick = () => { if (running) end(); else { cfg.pass_lost = false; begin(); } };
   $("log-clear").onclick = () => ($("log").innerHTML = "");
   $("quit").onclick = () => invoke("quit");
   $("upd").onclick = update;
@@ -586,6 +647,7 @@ setInterval(async () => {
   running = init.running;
   own = await invoke("monitors");
   linux = init.os === "linux";
+  myName = init.name;
   if (linux) {
     $("tabs").hidden = true; // a aparencia do cursor ainda e so do Windows
     cfg.mode = 0; // os outros modos ainda sao so do Windows
@@ -610,12 +672,14 @@ setInterval(async () => {
   bind();
   await listen("engine-line", (e) => onLine(e.payload));
   await listen("engine-died", () => {
-    running = false;
+    running = follow = linked = locked = false;
     startedAt = 0;
     setStatus("err", "O motor parou", "O programa de fundo fechou sozinho. Veja o registro.");
     render();
   });
   setStatus(st.kind, st.title, st.detail);
   await render();
-  if (init.autostarted && !running) begin();
+  // a senha gravada nao abriu: nunca inicia sozinho sem senha no lugar dela
+  if (cfg.pass_lost) setStatus("err", "Digite a senha", "A senha gravada nao abre nesta conta do Windows. Digite de novo em Conexao.");
+  else if (!running && (init.autostarted || (cfg.reconnect && cfg.last && cfg.mode !== 3))) begin(true);
 })();

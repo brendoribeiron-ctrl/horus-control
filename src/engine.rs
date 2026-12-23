@@ -82,7 +82,10 @@ struct State {
     // movimento do mouse acumulado para mandar em lotes (menos pacotes)
     pend: (i32, i32),
     last_flush: std::time::Instant,
-    hk: [Hk; 5], // atalhos: voltar, alternar, sair, enviar-mouse, segurar-para-mexer-o-outro
+    hk: [Hk; 6], // atalhos: voltar, alternar, sair, enviar-mouse, segurar-para-mexer-o-outro, travar-a-borda
+    locked: bool,    // borda travada pelo atalho (vale nos dois PCs)
+    lock_full: bool, // opcao: a borda trava sozinha com algo em tela cheia
+    lock_told: Option<std::time::Instant>, // ultimo aviso no registro (nao repetir a cada empurrao)
     last_remote: std::time::Instant, // ultimo movimento recebido do PC que controla
     local_acc: (i32, std::time::Instant), // movimento fisico local acumulado (retomar controle)
     incoming: Option<Incoming>, // arquivos chegando do outro PC
@@ -103,7 +106,7 @@ struct State {
     red_queue: Vec<(u32, u16, (i32, i32))>,  // cliques do vermelho enquanto o seu mouse segura: (botoes, dado, onde)
 }
 
-const HK_KEYS: [&str; 5] = ["hk_ret", "hk_switch", "hk_quit", "hk_send", "hk_hold"];
+const HK_KEYS: [&str; 6] = ["hk_ret", "hk_switch", "hk_quit", "hk_send", "hk_hold", "hk_lock"];
 
 fn config_file() -> std::path::PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
@@ -157,6 +160,11 @@ fn load_direct_click() -> bool {
         .unwrap_or(true)
 }
 
+/// Opcao "travar em tela cheia" (desligada se nao estiver escrita no config.ini).
+fn load_lock_full() -> bool {
+    std::fs::read_to_string(config_file()).is_ok_and(|t| t.lines().any(|l| l.trim() == "lock_full=1"))
+}
+
 fn load_two_cursors() -> bool {
     std::fs::read_to_string(config_file())
         .map(|t| !t.lines().any(|l| l.trim() == "two_cursors=0"))
@@ -164,7 +172,7 @@ fn load_two_cursors() -> bool {
 }
 
 /// Le os atalhos do config.ini (a mesma configuracao da janela); o que faltar usa o padrao.
-fn load_hotkeys() -> [Hk; 5] {
+fn load_hotkeys() -> [Hk; 6] {
     let mut hk = DEFAULT_HK;
     if let Ok(txt) = std::fs::read_to_string(config_file()) {
         for line in txt.lines() {
@@ -201,7 +209,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, direct_click: true, direct_down: None, direct_seen: Vec::new(), two_cursors: true, ghost_on: false, ghost_drag: None, ghost_btns: 0, main_ov: HWND::default(), hold_hook: None, cur_hot: (0, 0), red_hot: (0, 0), look_stamp: None, main_queue: Vec::new(), red_queue: Vec::new(), origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, direct_click: true, direct_down: None, direct_seen: Vec::new(), two_cursors: true, ghost_on: false, ghost_drag: None, ghost_btns: 0, main_ov: HWND::default(), hold_hook: None, cur_hot: (0, 0), red_hot: (0, 0), look_stamp: None, main_queue: Vec::new(), red_queue: Vec::new(), origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK, locked: false, lock_full: false, lock_told: None,
     });
 }
 
@@ -321,7 +329,7 @@ pub fn engine_main() -> Result<()> {
         });
         // atalhos (configuraveis pela aba "Atalhos" da janela; lidos do config.ini)
         let hk = load_hotkeys();
-        st(|s| { s.hk = hk; s.two_cursors = load_two_cursors(); s.direct_click = load_direct_click(); });
+        st(|s| { s.hk = hk; s.two_cursors = load_two_cursors(); s.direct_click = load_direct_click(); s.lock_full = load_lock_full(); });
         reload_layout(true);
         let (k_ret, k_switch, k_quit, k_send) = (hk[0], hk[1], hk[2], hk[3]);
         if RegisterHotKey(Some(hwnd), 1, to_mod(k_quit.mods), k_quit.vk).is_err() {
@@ -374,6 +382,9 @@ pub fn engine_main() -> Result<()> {
                     let _ = RegisterHotKey(Some(hwnd), 4, to_mod(k_ret.mods), other);
                 }
                 let _ = RegisterHotKey(Some(hwnd), 5, to_mod(k_switch.mods), k_switch.vk);
+                if RegisterHotKey(Some(hwnd), 6, to_mod(hk[5].mods) | MOD_NOREPEAT, hk[5].vk).is_err() {
+                    println!("[aviso] {} (travar a borda) ja esta em uso por outro programa. Troque em Atalhos.", hk_name(hk[5]));
+                }
                 if st(|s| s.two_cursors) {
                     println!("Dois cursores: o mouse do outro PC aparece aqui como um 2o cursor, e o mouse daqui continua livre.");
                 }
@@ -476,6 +487,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                     2 => toggle_sending(h),
                     3 | 4 => return_to_origin(),
                     5 => switch_pc(),
+                    6 => set_lock(!st(|s| s.locked), true),
                     _ => PostQuitMessage(0),
                 }
                 LRESULT(0)
@@ -685,8 +697,8 @@ fn reload_layout(first: bool) {
         return;
     }
     let Some((mons, layout, rev)) = load_layout() else { return };
-    let dc = load_direct_click();
-    st(|s| s.direct_click = dc);
+    let (dc, lf) = (load_direct_click(), load_lock_full());
+    st(|s| { s.direct_click = dc; s.lock_full = lf; });
     let changed = st(|s| {
         s.cfg_stamp = stamp;
         if !mons.is_empty() && s.remote_mons.is_empty() {
@@ -885,6 +897,9 @@ unsafe fn on_raw_link(relative: bool, dx: i32, dy: i32, flags: u32, data: u16) {
                     return;
                 }
                 if let Route::There(x, y) = route_if_outside(p, dx, dy) {
+                    if edge_locked(p) {
+                        return;
+                    }
                     release_all_keys();
                     end_ghost("o mouse deste PC atravessou a borda");
                     st(|s| s.ctl = Ctl::Local);
@@ -925,10 +940,81 @@ fn route_if_outside(p: POINT, dx: i32, dy: i32) -> Route {
     route(p, dx, dy)
 }
 
+// ---------------------------------------------------------------- trava da borda
+
+/// Trava ou destrava a borda. `tell` = foi neste PC: avisa o outro (a trava vale nos dois).
+unsafe fn set_lock(on: bool, tell: bool) {
+    unsafe {
+        let ctl = st(|s| { s.locked = on; s.lock_told = None; s.ctl });
+        if tell {
+            net::send(&Msg::Lock(on));
+        }
+        let by = if tell { "" } else { " pelo outro PC" };
+        println!("[trava] borda {}{by}{}", if on { "travada" } else { "destravada" }, if on { ": o cursor nao troca de PC pela borda" } else { "" });
+        println!("@lock {}", on as u8);
+        // o anel aparece no PC onde o cursor de quem apertou esta
+        if (tell && ctl != Ctl::Remote) || (!tell && ctl == Ctl::Controlled) {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            if !tell && st(|s| s.ghost_on) {
+                (p.x, p.y) = st(|s| s.pos2);
+            }
+            show_pulse(p.x, p.y, if on { PULSE_LOCK } else { PULSE_HOME });
+        }
+    }
+}
+
+/// O cursor em p ia sair pela borda: a trava segura? (chamar so quando ele ia mesmo sair)
+unsafe fn edge_locked(p: POINT) -> bool {
+    unsafe {
+        let (locked, full) = st(|s| (s.locked, s.lock_full));
+        let why = if locked {
+            format!("borda travada (destrave com {})", hk_name(st(|s| s.hk[5])))
+        } else if full && fullscreen_at(p) {
+            "ha algo em tela cheia aqui".into()
+        } else {
+            return false;
+        };
+        if st(|s| s.lock_told.is_none_or(|t| t.elapsed().as_secs() >= 20)) {
+            println!("[trava] o cursor ficou neste PC: {why}");
+        }
+        st(|s| s.lock_told = Some(std::time::Instant::now()));
+        true
+    }
+}
+
+/// A janela em uso ocupa o monitor inteiro onde esta o ponto? (jogo, video, apresentacao)
+unsafe fn fullscreen_at(p: POINT) -> bool {
+    unsafe {
+        let w = GetForegroundWindow();
+        if w.is_invalid() || w == GetDesktopWindow() || w == GetShellWindow() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(w, &mut cls) as usize;
+        if matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "WorkerW" | "Progman") {
+            return false; // area de trabalho
+        }
+        // maximizada com a barra de tarefas escondida tambem cobre tudo, mas nao e tela cheia
+        let style = GetWindowLongPtrW(w, GWL_STYLE) as u32;
+        if IsZoomed(w).as_bool() && style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0 {
+            return false;
+        }
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut r = RECT::default();
+        if !GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() || GetWindowRect(w, &mut r).is_err() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+}
+
 /// Cursor deste PC empurrando a borda: vai para o outro PC ou da a volta aqui mesmo.
 unsafe fn cross_from_here(p: POINT, dx: i32, dy: i32) {
     unsafe {
         match route_if_outside(p, dx, dy) {
+            Route::There(..) | Route::Here(..) if edge_locked(p) => {}
             Route::There(x, y) => {
                 println!("[monitores] saiu daqui em {},{} indo {}: entra no outro PC em {x},{y}", p.x, p.y, dir_name(dx, dy));
                 enter_remote_at(x, y)
@@ -1074,7 +1160,7 @@ unsafe fn go_home() {
     unsafe {
         let (x, y) = st(|s| s.origin);
         let _ = SetCursorPos(x, y);
-        show_pulse(x, y);
+        show_pulse(x, y, PULSE_HOME);
     }
 }
 
@@ -1095,8 +1181,13 @@ fn monitor_center_at_cursor() -> (i32, i32) {
 // ---- anel animado (feedback visual do retorno)
 const PULSE: i32 = 240;
 
-unsafe fn show_pulse(x: i32, y: i32) {
+const PULSE_HOME: u32 = 0x00D2_C800; // ciano vivo (BGR)
+const PULSE_LOCK: u32 = 0x0030_A0FF; // laranja: borda travada
+static PULSE_COLOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PULSE_HOME);
+
+unsafe fn show_pulse(x: i32, y: i32, color: u32) {
     unsafe {
+        PULSE_COLOR.store(color, Ordering::SeqCst);
         let hinst = HINSTANCE(HINST.load(Ordering::SeqCst) as *mut _);
         let cls = w!("HorusControlPulse");
         let _ = RegisterClassW(&WNDCLASSW {
@@ -1137,7 +1228,7 @@ unsafe extern "system" fn pulse_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
                 for k in 0..2 {
                     let r = (c - 6) - (f + k * 8) * (c - 24) / 26;
                     if r > 8 {
-                        let pen = CreatePen(PS_SOLID, 6 - k * 2, COLORREF(0x00D2_C800)); // ciano vivo (BGR)
+                        let pen = CreatePen(PS_SOLID, 6 - k * 2, COLORREF(PULSE_COLOR.load(Ordering::SeqCst)));
                         let old = SelectObject(dc, pen.into());
                         let nb = SelectObject(dc, GetStockObject(NULL_BRUSH));
                         let _ = Ellipse(dc, c - r, c - r, c + r, c + r);
@@ -1187,8 +1278,12 @@ unsafe fn handle_msg(m: Msg) {
             Msg::Connected(peer) => {
                 st(|s| { s.connected = true; s.armed = false; s.arm_from = None; });
                 println!("[rede] pareado com o outro PC");
+                net::send(&Msg::Name(crate::discovery::computer_name()));
                 if mode == Mode::Link {
                     net::send(&Msg::Monitors(own_monitors()));
+                    if st(|s| s.locked) {
+                        net::send(&Msg::Lock(true));
+                    }
                 }
                 if mode == Mode::Link && peer != side.opposite_id() {
                     println!(
@@ -1238,6 +1333,8 @@ unsafe fn handle_msg(m: Msg) {
                     let _ = SetCursorPos(x, y);
                 }
             }
+            Msg::Name(n) => println!("@peer {n}"),
+            Msg::Lock(on) if mode == Mode::Link => set_lock(on, false),
             Msg::Monitors(list) if mode == Mode::Link => {
                 let n = list.len();
                 st(|s| s.remote_mons = list.clone());
@@ -1323,6 +1420,7 @@ unsafe fn handle_msg(m: Msg) {
                 }
                 // fora dos monitores daqui: volta para o PC de origem, da a volta ou para na borda
                 let target = match route_if_outside(p, dx, dy) {
+                    Route::There(..) | Route::Here(..) if edge_locked(p) => clamp_own((p.x, p.y), (p.x + dx, p.y + dy)),
                     Route::There(x, y) => {
                         println!("[monitores] o mouse do outro PC saiu daqui em {},{} indo {}: volta para la em {x},{y}", p.x, p.y, dir_name(dx, dy));
                         end_ghost("voltou para o outro PC");
@@ -1442,6 +1540,8 @@ unsafe extern "system" fn ms_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 
+static LOCK_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 unsafe extern "system" fn kb_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code >= 0 {
@@ -1461,6 +1561,9 @@ unsafe extern "system" fn kb_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     }
                     ((s.mods.2 as u32) | ((s.mods.0 as u32) << 1) | ((s.mods.1 as u32) << 2), s.hk)
                 });
+                if up && vk == hk[5].vk {
+                    LOCK_HELD.store(false, Ordering::SeqCst);
+                }
                 if !up {
                     let h = MSG_HWND.load(Ordering::SeqCst);
                     // voltar para este PC: o atalho configurado, o de alternar, ou o de emergencia
@@ -1470,6 +1573,13 @@ unsafe extern "system" fn kb_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         || (mods_now == hk[1].mods && vk == hk[1].vk);
                     if back {
                         let _ = PostMessageW(Some(HWND(h as *mut _)), WM_FORCE_LOCAL, WPARAM(0), LPARAM(0));
+                        return LRESULT(1);
+                    }
+                    if mods_now == hk[5].mods && vk == hk[5].vk {
+                        // segurar a tecla repete o aviso: vale so a primeira vez
+                        if !LOCK_HELD.swap(true, Ordering::SeqCst) {
+                            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_HOTKEY, WPARAM(6), LPARAM(0));
+                        }
                         return LRESULT(1);
                     }
                     if mods_now == hk[2].mods && vk == hk[2].vk {

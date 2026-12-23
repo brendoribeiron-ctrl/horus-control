@@ -143,6 +143,7 @@ struct State {
     buttons: u32,     // botoes apertados agora (bit = botao)
     wheel: (i32, i32), // resto da rodinha (unidades de 1/120 de clique)
     files_warned: bool,
+    locked: bool, // borda travada (atalho no Windows)
 }
 
 static ST: Mutex<Option<State>> = Mutex::new(None);
@@ -517,6 +518,7 @@ fn handle(m: Msg) {
         Msg::Connected(peer) => {
             st(|s| s.connected = true);
             println!("[rede] pareado com o outro PC");
+            net::send(&Msg::Name(crate::discovery::computer_name()));
             net::send(&Msg::Monitors(st(|s| s.own.clone())));
             if peer != side.opposite_id() {
                 println!(
@@ -527,7 +529,7 @@ fn handle(m: Msg) {
         }
         Msg::Disconnected => {
             release_all();
-            st(|s| { s.connected = false; s.ctl = Ctl::Local; });
+            st(|s| { s.connected = false; s.ctl = Ctl::Local; s.locked = false; });
             println!("[rede] desconectado");
         }
         Msg::Monitors(list) => {
@@ -543,6 +545,12 @@ fn handle(m: Msg) {
                 println!("@layout {ox},{oy}");
                 describe_layout();
             }
+        }
+        Msg::Name(n) => println!("@peer {n}"),
+        Msg::Lock(on) => {
+            st(|s| s.locked = on);
+            println!("@lock {}", on as u8);
+            println!("[trava] borda {} pelo outro PC", if on { "travada" } else { "destravada" });
         }
         Msg::Layout(x, y) => {
             st(|s| s.layout = Some((-x, -y)));
@@ -570,6 +578,7 @@ fn handle(m: Msg) {
             let p = st(|s| s.pos);
             let (dx, dy) = (dx as i32, dy as i32);
             let target = match route(p, dx, dy) {
+                Route::There(..) | Route::Here(..) if st(|s| s.locked) => clamp_own(p, (p.0 + dx, p.1 + dy)),
                 Route::There(x, y) => {
                     println!("[monitores] o mouse do outro PC saiu daqui em {},{} indo {}: volta para la em {x},{y}", p.0, p.1, dir_name(dx, dy));
                     release_all();
@@ -624,7 +633,7 @@ pub fn engine_main() -> Result<(), String> {
     *ST.lock().unwrap() = Some(State {
         side, ctl: Ctl::Local, connected: false, pos: (own[0][0] + own[0][2] / 2, own[0][1] + own[0][3] / 2),
         own: own.clone(), remote_mons: Vec::new(), layout: None, layout_rev: 0, cfg_stamp: None,
-        keys: Vec::new(), buttons: 0, wheel: (0, 0), files_warned: false,
+        keys: Vec::new(), buttons: 0, wheel: (0, 0), files_warned: false, locked: false,
     });
     if let Err(e) = create_devices() {
         println!("[erro] {e}");

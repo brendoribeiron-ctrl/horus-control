@@ -22,6 +22,7 @@ mod net;
 #[cfg(windows)]
 mod pack;
 mod range;
+mod secret;
 mod ui;
 mod updater;
 

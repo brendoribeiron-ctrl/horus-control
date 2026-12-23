@@ -74,6 +74,14 @@ Use `-` no lugar da senha para lê-la da variável de ambiente `HORUS_PASSWORD`.
 cursor ao PC de origem (nos dois PCs), `Ctrl+Alt+Insert` alterna de PC sem usar a borda, `Ctrl+Alt+Q`
 fecha o programa. `Ctrl+Alt+End` é a saída de emergência fixa.
 
+**Travar a borda:** `Ctrl+Alt+Home` prende o cursor no PC em que ele está (vale nos dois PCs, até apertar de
+novo); a linha entre os monitores fica tracejada. Os atalhos de voltar e de alternar continuam funcionando.
+Com a opção *Travar em tela cheia*, a borda trava sozinha enquanto a janela em uso ocupar o monitor inteiro.
+
+**Conectar sozinho:** depois de conectar uma vez, os dois PCs voltam a se conectar só de abrir o Horus nos
+dois. O outro PC é achado pelo nome, mesmo que o IP mude. *Parar* vale até abrir o programa de novo; para não
+conectar mais ao abrir, desligue em Opções. Os dois PCs precisam da versão 0.10 ou mais nova.
+
 **Conexão estável:** batimento a cada 1 s (queda detectada em ~6 s, com o motivo no registro e
 reconexão automática), envio em fila separada (rede lenta nunca trava mouse/teclado) e vigia que
 libera o mouse/teclado se o programa travar.
@@ -141,10 +149,10 @@ Gera um único arquivo: `target/release/horus-control.exe`.
 - Não envia `Ctrl+Alt+Del`; não funciona na tela de login nem em apps como administrador
   no PC controlado (exigiria um serviço do Windows)
 - A chave é derivada da senha: use uma senha longa
-- A interface guarda a senha em texto simples em `%APPDATA%\horus-control\config.ini`
-- Só texto na área de transferência
-- O clique direito e a rolagem do modo "segundo mouse" ainda não existem
-- Windows apenas
+- A senha fica no `%APPDATA%\horus-control\config.ini`, criptografada pelo Windows (DPAPI): só abre na sua
+  conta, neste PC. Um programa rodando na sua conta ainda consegue pedir ao Windows para abri-la. No Linux
+  ela fica em texto, num arquivo que só o dono pode ler
+- O Linux só recebe (veja a seção acima)
 
 ## Aviso
 

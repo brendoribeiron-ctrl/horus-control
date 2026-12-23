@@ -44,6 +44,8 @@ pub enum Msg {
     LeaveAt(i32, i32),    // o controle volta para o PC de origem neste ponto (coordenadas dele)
     Monitors(Vec<[i32; 4]>), // monitores de quem manda: x, y, largura, altura
     Layout(i32, i32),     // onde fica a origem da tela de quem RECEBE, nas coordenadas de quem manda
+    Lock(bool),           // borda travada: o cursor nao troca de PC pela borda
+    Name(String),         // nome deste PC (para reconectar nele depois)
     // eventos internos (nao vao pela rede)
     Connected(u8),
     Disconnected,
@@ -87,6 +89,8 @@ impl Msg {
             Msg::EnterAt(x, y) => { v.push(18); v.extend(x.to_le_bytes()); v.extend(y.to_le_bytes()); }
             Msg::LeaveAt(x, y) => { v.push(19); v.extend(x.to_le_bytes()); v.extend(y.to_le_bytes()); }
             Msg::Layout(x, y) => { v.push(21); v.extend(x.to_le_bytes()); v.extend(y.to_le_bytes()); }
+            Msg::Lock(on) => { v.push(22); v.push(*on as u8); }
+            Msg::Name(n) => { v.push(23); v.extend(n.as_bytes()); }
             Msg::Monitors(list) => {
                 v.push(20);
                 for m in list.iter().take(16) {
@@ -150,6 +154,8 @@ impl Msg {
             18 => Msg::EnterAt(i32at(1)?, i32at(5)?),
             19 => Msg::LeaveAt(i32at(1)?, i32at(5)?),
             21 => Msg::Layout(i32at(1)?, i32at(5)?),
+            22 => Msg::Lock(*b.get(1)? != 0),
+            23 => Msg::Name(crate::discovery::clean(&String::from_utf8_lossy(&b[1..]), 40)),
             20 => {
                 let n = ((b.len() - 1) / 16).min(16);
                 let mut list = Vec::with_capacity(n);

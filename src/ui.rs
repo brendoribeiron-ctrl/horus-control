@@ -143,7 +143,7 @@ pub fn config_path() -> std::path::PathBuf {
     base.join("horus-control").join("config.ini")
 }
 
-const HK_KEYS: [&str; 5] = ["hk_ret", "hk_switch", "hk_quit", "hk_send", "hk_hold"];
+const HK_KEYS: [&str; 6] = ["hk_ret", "hk_switch", "hk_quit", "hk_send", "hk_hold", "hk_lock"];
 
 #[derive(Clone, PartialEq)]
 struct Cfg {
@@ -159,20 +159,50 @@ struct Cfg {
     layout: Option<(i32, i32)>,  // origem da tela do outro PC nas coordenadas daqui
     net: String,                 // faixa de rede (vazio = todas)
     rev: u32,                    // sobe a cada arrumacao feita pelo usuario
-    hk: [Hk; 5],
+    hk: [Hk; 6],
+    pass_lost: bool,  // havia senha gravada, mas ela nao abre nesta conta do Windows
+    reconnect: bool,  // ao abrir, volta sozinho ao ultimo PC
+    last: String,     // nome do ultimo PC pareado ("?" = versao antiga, que nao diz o nome)
+    lock_full: bool,  // trava a borda com algo em tela cheia
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        Cfg {
+            mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true,
+            remote: String::new(), layout: None, rev: 0, net: String::new(), hk: DEFAULT_HK,
+            pass_lost: false, reconnect: true, last: String::new(), lock_full: false,
+        }
+    }
 }
 
 impl Cfg {
     fn load() -> Option<Cfg> {
+        Cfg::read(true)
+    }
+
+    /// `pass` = false: sem abrir a senha (para quem le o arquivo a toda hora).
+    fn read(pass: bool) -> Option<Cfg> {
         let txt = std::fs::read_to_string(config_path()).ok()?;
-        let mut c = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, net: String::new(), hk: DEFAULT_HK };
+        let mut c = Cfg::default();
+        let mut has_lock = false;
         for line in txt.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
                 "mode" => c.mode = v.parse::<usize>().unwrap_or(0).min(4),
                 "ip" => c.ip = v.into(),
                 "port" => c.port = v.into(),
-                "pass" => c.pass = v.into(),
+                "pass" | "pass_enc" => {
+                    if pass {
+                        match crate::secret::read(k, v) {
+                            Some(Ok(p)) => c.pass = p,
+                            _ => c.pass_lost = true,
+                        }
+                    }
+                }
+                "reconnect" => c.reconnect = v != "0",
+                "last_peer" => c.last = v.into(),
+                "lock_full" => c.lock_full = v == "1",
                 "side" => c.side = v.parse::<u8>().unwrap_or(1).min(3),
                 "auto" => c.auto = v == "1",
                 "two_cursors" => c.two = v != "0",
@@ -191,13 +221,29 @@ impl Cfg {
                         if let (Ok(m), Ok(vk)) = (m.parse::<u32>(), vk.parse::<u32>()) {
                             if vk != 0 {
                                 c.hk[i] = Hk { mods: m & 7, vk };
+                                has_lock |= i == 5;
                             }
                         }
                     }
                 }
             }
         }
+        // configuracao de antes deste atalho: o padrao dele pode ja estar em uso em outra acao
+        if !has_lock {
+            if let Some(h) = [0x24, 0x21, 0x22, 0x58, 0x4C, 0x4B].map(|vk| Hk { mods: 6, vk }).into_iter().find(|h| !c.hk[..5].contains(h)) {
+                c.hk[5] = h;
+            }
+        }
         Some(c)
+    }
+
+    /// Ate a 0.9.1 a senha ficava em texto no arquivo: grava de novo, protegida.
+    #[cfg(windows)]
+    fn migrate_pass(&self) {
+        let plain = std::fs::read_to_string(config_path()).is_ok_and(|t| t.lines().any(|l| l.strip_prefix("pass=").is_some_and(|v| !v.is_empty())));
+        if plain && crate::secret::protect(&self.pass).is_some() {
+            self.save();
+        }
     }
 
     fn save(&self) {
@@ -206,18 +252,26 @@ impl Cfg {
             let _ = std::fs::create_dir_all(d);
         }
         let mut t = format!(
-            "mode={}\nip={}\nport={}\npass={}\nside={}\nauto={}\ntwo_cursors={}\ndirect_click={}\n",
-            self.mode, self.ip, self.port, self.pass, self.side, self.auto as u8, self.two as u8, self.direct as u8
+            "mode={}\nip={}\nport={}\n{}\nside={}\nauto={}\ntwo_cursors={}\ndirect_click={}\n",
+            self.mode, self.ip, self.port, crate::secret::line(&self.pass, self.pass_lost), self.side, self.auto as u8, self.two as u8, self.direct as u8
         );
         t += &format!("net={}\n", self.net);
+        t += &format!("reconnect={}\nlast_peer={}\nlock_full={}\n", self.reconnect as u8, self.last, self.lock_full as u8);
         t += &format!("remote_mons={}\n", self.remote);
         if let Some((x, y)) = self.layout {
             t += &format!("layout={x},{y}\n");
         }
         t += &format!("layout_rev={}\n", self.rev);
         // hk_hold e a ultima linha: o motor so le o arquivo quando ela ja esta la
-        for (k, h) in HK_KEYS.iter().zip(self.hk.iter()) {
-            t += &format!("{k}={}:{}\n", h.mods, h.vk);
+        for i in [0, 1, 2, 3, 5, 4] {
+            t += &format!("{}={}:{}\n", HK_KEYS[i], self.hk[i].mods, self.hk[i].vk);
+        }
+        #[cfg(unix)]
+        {
+            // a senha esta no arquivo: so o dono pode ler
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let _ = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&p);
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
         }
         let _ = std::fs::write(p, t);
         crate::range::set(&self.net);
@@ -523,6 +577,14 @@ struct CfgDto {
     #[serde(default)]
     rev: u32,
     hk: Vec<HkDto>,
+    #[serde(default)]
+    pass_lost: bool,
+    #[serde(default = "yes")]
+    reconnect: bool,
+    #[serde(default)]
+    last: String,
+    #[serde(default)]
+    lock_full: bool,
 }
 
 fn yes() -> bool {
@@ -539,11 +601,12 @@ impl CfgDto {
             net: c.net.clone(),
             rev: c.rev,
             hk: c.hk.iter().map(|h| HkDto { mods: h.mods, vk: h.vk }).collect(),
+            pass_lost: c.pass_lost, reconnect: c.reconnect, last: c.last.clone(), lock_full: c.lock_full,
         }
     }
     fn to_cfg(&self) -> Cfg {
         let mut hk = DEFAULT_HK;
-        for (i, h) in self.hk.iter().take(5).enumerate() {
+        for (i, h) in self.hk.iter().take(6).enumerate() {
             if h.vk != 0 {
                 hk[i] = Hk { mods: h.mods & 7, vk: h.vk };
             }
@@ -556,6 +619,7 @@ impl CfgDto {
             net: crate::range::Range::parse(&self.net).ok().flatten().map(|r| r.to_string()).unwrap_or_default(),
             rev: self.rev,
             hk,
+            pass_lost: self.pass_lost, reconnect: self.reconnect, last: crate::discovery::clean(&self.last, 40), lock_full: self.lock_full,
         }
     }
 }
@@ -566,6 +630,7 @@ struct Init {
     defaults: Vec<HkDto>,
     version: &'static str,
     os: &'static str,
+    name: String,
     elevated: bool,
     autostarted: bool,
     running: bool,
@@ -573,12 +638,13 @@ struct Init {
 
 #[tauri::command]
 fn init() -> Init {
-    let defaults = Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, net: String::new(), hk: DEFAULT_HK };
+    let defaults = Cfg::default();
     let saved = Cfg::load();
     Init {
         cfg: CfgDto::from_cfg(saved.as_ref().unwrap_or(&defaults)),
         defaults: DEFAULT_HK.iter().map(|h| HkDto { mods: h.mods, vk: h.vk }).collect(),
         version: crate::updater::VERSION,
+        name: crate::discovery::computer_name(),
         os: if cfg!(windows) { "windows" } else { "linux" },
         #[cfg(windows)]
         elevated: is_elevated(),
@@ -624,7 +690,7 @@ fn local_ip() -> LocalIp {
 
 /// O que este PC anuncia na rede: a porta e se esta esperando conexao.
 fn beacon_info() -> (String, &'static str) {
-    let c = Cfg::load().unwrap_or_else(|| Cfg { mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true, remote: String::new(), layout: None, rev: 0, net: String::new(), hk: DEFAULT_HK });
+    let c = Cfg::read(false).unwrap_or_default();
     let port = if c.port.trim().is_empty() { "7777".to_string() } else { c.port.trim().to_string() };
     let running = CHILD.lock().unwrap().is_some();
     let waiting = c.mode == 1 || ((c.mode == 0 || c.mode == 4) && c.ip.trim().is_empty());
@@ -865,8 +931,8 @@ fn start(cfg: CfgDto) -> Result<(), String> {
     if c.mode == 2 && c.ip.trim().is_empty() {
         return Err("Neste modo e preciso o IP do outro PC (rode ipconfig nele e use o IPv4).".into());
     }
-    for i in 0..5 {
-        for j in (i + 1)..5 {
+    for i in 0..6 {
+        for j in (i + 1)..6 {
             if c.hk[i] == c.hk[j] {
                 return Err(format!("{} esta em duas acoes. Mude um deles em Atalhos.", hk_name(c.hk[i])));
             }
@@ -948,6 +1014,8 @@ pub fn run() {
             let _ = APP.set(app.handle().clone());
             if let Some(c) = Cfg::load() {
                 crate::range::set(&c.net);
+                #[cfg(windows)]
+                c.migrate_pass();
             }
             crate::discovery::start(beacon_info);
             let win = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()));

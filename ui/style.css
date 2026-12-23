@@ -88,7 +88,7 @@ button:disabled { cursor: default; }
   grid-template-areas:
     "status mon mon modes"
     "conn   mon mon keys"
-    "opts   log log keys";
+    "opts   opts log keys";
 }
 .card { background: var(--card); padding: 16px 18px; position: relative; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
 .card h2 { font-size: 12px; font-weight: 400; text-transform: uppercase; display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
@@ -99,7 +99,7 @@ button:disabled { cursor: default; }
 
 /* status */
 .status { grid-area: status; transition: background .25s; }
-.status .big { font-size: 34px; line-height: 1.05; margin-top: auto; text-transform: uppercase; word-break: break-word; }
+.status .big { font-size: 30px; line-height: 1.05; margin-top: auto; text-transform: uppercase; word-break: break-word; }
 .status .detail { color: var(--dim); margin-top: 10px; font-size: 12px; min-height: 30px; }
 .status.ok, .status.ctl { background: var(--blue); }
 .status.ok .detail, .status.ctl .detail { color: #d9dde6; }
@@ -151,7 +151,8 @@ input::placeholder { color: #55554f; }
 
 /* opcoes */
 .opts { grid-area: opts; gap: 9px; }
-.opts h2 { margin-bottom: 0; }
+.opts h2 { margin-bottom: 4px; }
+.toggles { display: grid; grid-template-columns: 1fr 1fr; gap: 16px 20px; }
 .toggle { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
 .toggle input { display: none; }
 .sw { flex: none; width: 30px; height: 16px; border: 1px solid var(--line); position: relative; margin-top: 2px; }
@@ -188,6 +189,8 @@ input::placeholder { color: #55554f; }
 #canvas .rem text { fill: var(--text); }
 #canvas .group { fill: var(--dim); text-anchor: start; }
 #canvas .bridge { stroke: #f1efe6; stroke-width: 4; vector-effect: non-scaling-stroke; stroke-linecap: square; }
+#canvas .bridge.locked { stroke: var(--warn); stroke-dasharray: 10 8; }
+.note.locked { color: var(--warn); }
 .mon-off { display: none; position: absolute; inset: 52px 18px 18px; place-items: center; color: var(--dim); text-transform: uppercase; font-size: 12px; background: rgba(17,17,19,.72); }
 .mon.off .mon-off { display: grid; }
 .mon.off #canvas { opacity: .25; }

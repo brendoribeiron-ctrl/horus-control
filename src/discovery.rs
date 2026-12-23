@@ -83,7 +83,7 @@ pub fn listening() -> bool {
     LISTENING.get().copied().unwrap_or(true)
 }
 
-fn computer_name() -> String {
+pub fn computer_name() -> String {
     #[cfg(windows)]
     let n = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
     #[cfg(not(windows))]
@@ -92,7 +92,7 @@ fn computer_name() -> String {
 }
 
 /// Tira separadores e caracteres de controle, e corta o tamanho.
-fn clean(s: &str, max: usize) -> String {
+pub fn clean(s: &str, max: usize) -> String {
     s.chars().filter(|c| !c.is_control() && *c != '\t').take(max).collect()
 }
 

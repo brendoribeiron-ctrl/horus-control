@@ -8,13 +8,16 @@ pub struct Hk {
     pub vk: u32,
 }
 
-/// Padroes: voltar = Ctrl+Alt+Pause, alternar = Ctrl+Alt+Insert, sair = Ctrl+Alt+Q, enviar = Ctrl+Alt+M.
-pub const DEFAULT_HK: [Hk; 5] = [
+/// Padroes: voltar = Ctrl+Alt+Pause, alternar = Ctrl+Alt+Insert, sair = Ctrl+Alt+Q, enviar = Ctrl+Alt+M,
+/// segurar = Scroll Lock, travar a borda = Ctrl+Alt+Home
+/// (as letras com Ctrl+Alt costumam estar em uso por outros programas).
+pub const DEFAULT_HK: [Hk; 6] = [
     Hk { mods: 6, vk: 0x13 },
     Hk { mods: 6, vk: 0x2D },
     Hk { mods: 6, vk: 0x51 },
     Hk { mods: 6, vk: 0x4D },
     Hk { mods: 0, vk: 0x91 }, // segurar: Scroll Lock
+    Hk { mods: 6, vk: 0x24 },
 ];
 pub fn hk_name(h: Hk) -> String {
     let mut s = String::new();

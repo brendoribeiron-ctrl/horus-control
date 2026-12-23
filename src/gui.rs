@@ -815,8 +815,8 @@ fn save_config(h: HWND) {
         let _ = std::fs::create_dir_all(d);
     }
     let txt = format!(
-        "mode={}\nip={}\nport={}\npass={}\nside={}\nauto={}\n",
-        mode_index(h), get_text(h, ID_IP), get_text(h, ID_PORT), get_text(h, ID_PASS),
+        "mode={}\nip={}\nport={}\n{}\nside={}\nauto={}\n",
+        mode_index(h), get_text(h, ID_IP), get_text(h, ID_PORT), crate::secret::line(&get_text(h, ID_PASS), false),
         SIDE.load(Ordering::SeqCst), is_checked(h, ID_AUTO) as u8
     );
     let mut txt = txt;
@@ -841,7 +841,7 @@ fn load_config(h: HWND) -> String {
                 }
                 "ip" => set_text(h, ID_IP, v),
                 "port" => set_text(h, ID_PORT, v),
-                "pass" => { set_text(h, ID_PASS, v); pass = v.to_string(); }
+                "pass" | "pass_enc" => { pass = crate::secret::read(k, v).and_then(|r| r.ok()).unwrap_or_default(); set_text(h, ID_PASS, &pass); }
                 "side" => SIDE.store(v.parse::<u8>().unwrap_or(1).min(3), Ordering::SeqCst),
                 "auto" => {
                     SendMessageW(GetDlgItem(Some(h), ID_AUTO).unwrap(), BM_SETCHECK, Some(WPARAM((v == "1") as usize)), None);
