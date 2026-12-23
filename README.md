@@ -78,6 +78,18 @@ fecha o programa. `Ctrl+Alt+End` é a saída de emergência fixa.
 reconexão automática), envio em fila separada (rede lenta nunca trava mouse/teclado) e vigia que
 libera o mouse/teclado se o programa travar.
 
+## Aba Mouse (Windows)
+
+Muda a aparencia do cursor do outro PC (quando ele aparece aqui) e do cursor deste PC:
+
+- **Cor:** pinta a seta do seu esquema do Windows, na cor que voce escolher.
+- **Imagem:** usa uma foto ou desenho seu (PNG, JPG, GIF, WEBP, BMP, ICO) ou um cursor pronto (CUR, ANI).
+  Clique no desenho para escolher a ponta do clique. GIF e ANI ficam parados, no primeiro quadro.
+- **Tamanho:** de 50% a 400%.
+
+O cursor deste PC so muda enquanto o Horus esta aberto; ao sair, volta o do Windows. A escolha vale em
+cada PC separadamente.
+
 ## Linux (Zorin OS, Ubuntu e derivados)
 
 O PC com Linux **recebe** o mouse e o teclado do PC com Windows (modo Vai e volta), e a area de

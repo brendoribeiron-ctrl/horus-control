@@ -5,6 +5,8 @@
 //                      chama o proprio executavel assim, escondido.
 #![windows_subsystem = "windows"]
 
+#[cfg(windows)]
+mod cursor;
 mod dib;
 mod discovery;
 #[cfg(windows)]

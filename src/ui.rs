@@ -55,6 +55,8 @@ fn kill_with_us(child: &Child) {
 /// Encerra de vez: motor e interface.
 fn quit_app() {
     stop_engine();
+    #[cfg(windows)]
+    crate::cursor::reset(); // o cursor daqui volta a ser o do Windows
     std::process::exit(0);
 }
 
@@ -84,7 +86,7 @@ fn start_engine(mode: usize, ip: &str, port: &str, pass: &str, side: u8) -> Resu
     let mut cmd = Command::new(exe);
     cmd.args(&args).env("HORUS_PASSWORD", pass).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.creation_flags(0x0800_0000).env("HORUS_UI", "1"); // CREATE_NO_WINDOW
     #[cfg(target_os = "linux")]
     {
         if mode != 0 {
@@ -656,6 +658,86 @@ async fn grant_input() -> Result<(), String> {
     Err("so no Linux".into())
 }
 
+// ---------- aba Mouse (so no Windows)
+
+#[cfg(windows)]
+#[derive(Serialize)]
+struct PicDto {
+    w: i32,
+    h: i32,
+    hot: [i32; 2],
+    rgba: Vec<u8>,
+}
+
+#[cfg(windows)]
+#[derive(Serialize)]
+struct CursorDto {
+    looks: crate::cursor::Looks,
+    defaults: crate::cursor::Looks,
+    images: [bool; 2],            // ha imagem guardada: outro PC, este PC
+    pics: [Option<PicDto>; 2],    // como cada cursor fica
+}
+
+#[cfg(windows)]
+fn cursor_dto() -> CursorDto {
+    use crate::cursor::*;
+    let pic = |own| {
+        picture(own).map(|p| PicDto {
+            w: p.w,
+            h: p.h,
+            hot: [p.hot.0, p.hot.1],
+            rgba: p.px.chunks(4).flat_map(|c| {
+                let a = c[3] as u32;
+                let f = |v: u8| if a == 0 { 0 } else { (v as u32 * 255 / a).min(255) as u8 };
+                [f(c[2]), f(c[1]), f(c[0]), c[3]]
+            }).collect(),
+        })
+    };
+    CursorDto { looks: load(), defaults: Looks::default(), images: [has_image(false), has_image(true)], pics: [pic(false), pic(true)] }
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn cursor_get() -> CursorDto {
+    cursor_dto()
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn cursor_set(looks: crate::cursor::Looks) -> Result<CursorDto, String> {
+    crate::cursor::save(&looks)?;
+    crate::cursor::apply();
+    Ok(cursor_dto())
+}
+
+/// Guarda a imagem ja decodificada pela tela e passa a usa-la.
+#[cfg(windows)]
+#[tauri::command]
+fn cursor_image(own: bool, w: u32, h: u32, rgba: Vec<u8>, hot: [u8; 2]) -> Result<CursorDto, String> {
+    crate::cursor::save_image(own, w, h, &rgba)?;
+    let mut l = crate::cursor::load();
+    let k = if own { &mut l.own } else { &mut l.red };
+    k.kind = "image".into();
+    k.hot = hot;
+    cursor_set(l)
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn cursor_get() -> Result<(), String> {
+    Err("so no Windows".into())
+}
+#[cfg(not(windows))]
+#[tauri::command]
+fn cursor_set() -> Result<(), String> {
+    Err("so no Windows".into())
+}
+#[cfg(not(windows))]
+#[tauri::command]
+fn cursor_image() -> Result<(), String> {
+    Err("so no Windows".into())
+}
+
 #[tauri::command]
 fn save_cfg(cfg: CfgDto) {
     cfg.to_cfg().save();
@@ -750,14 +832,23 @@ fn show_main(app: &AppHandle) {
 
 pub fn run() {
     crate::updater::cleanup();
+    #[cfg(windows)]
+    crate::cursor::enable_own();
     crate::engine::show_cursor();
     let hidden = std::env::args().any(|a| a == "--autostart") && config_path().exists();
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![init, local_ip, peers, monitors, grant_input, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
+        .invoke_handler(tauri::generate_handler![init, local_ip, peers, monitors, grant_input, cursor_get, cursor_set, cursor_image, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
             crate::discovery::start(beacon_info);
-            tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+            let win = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()));
+            // so na compilacao de testes: deixa um script controlar a tela (nunca vai na release)
+            #[cfg(all(windows, debug_assertions))]
+            let win = match std::env::var("HORUS_TEST_ARGS") {
+                Ok(a) => win.additional_browser_args(&a),
+                Err(_) => win,
+            };
+            win
                 .title("Horus-control")
                 .inner_size(1120.0, 760.0)
                 .min_inner_size(1000.0, 700.0)

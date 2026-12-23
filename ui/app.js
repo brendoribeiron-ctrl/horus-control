@@ -158,7 +158,6 @@ function drawMonitors(dragOff) {
   }
 
   gRem.addEventListener("pointerdown", startDrag);
-  $("t-mons").textContent = `${own.length} + ${remoteList().length}`;
 }
 
 function startDrag(e) {
@@ -191,7 +190,6 @@ function startDrag(e) {
 async function render() {
   const m = cfg.mode;
   $("t-mode").textContent = MODES[m][0];
-  $("t-port").textContent = m === 3 ? "-" : (cfg.port || "7777");
   $("m-count").textContent = String(m + 1).padStart(2, "0") + " / 05";
 
   const ul = $("modes");
@@ -325,7 +323,7 @@ function onLine(line) {
   else if (line.includes("controle de volta") || line.includes("controle devolvido")) setStatus("ok", "Conectado", "O controle esta neste PC.");
   else if (line.includes("desconectado")) { if (st.kind !== "err") setStatus("wait", "Conexao perdida", "Tentando de novo..."); }
   else if (line.includes("aguardando conexao")) setStatus("wait", "Aguardando", "O outro PC ainda nao conectou.");
-  else if (line.includes("Mouse 2 definido")) setStatus("ok", "Mouse 2 ativo", "O cursor vermelho na tela e o segundo mouse.");
+  else if (line.includes("Mouse 2 definido")) setStatus("ok", "Mouse 2 ativo", "O 2o cursor na tela e o segundo mouse.");
 }
 
 async function update() {
@@ -508,7 +506,7 @@ function bind() {
     setTimeout(() => (b.textContent = myIp), 1200);
   };
   document.addEventListener("contextmenu", (e) => e.preventDefault());
-  window.addEventListener("resize", () => drawMonitors());
+  window.addEventListener("resize", () => { if (!$("v-main").hidden) drawMonitors(); });
 }
 
 setInterval(async () => {
@@ -535,6 +533,7 @@ setInterval(async () => {
   own = await invoke("monitors");
   linux = init.os === "linux";
   if (linux) {
+    $("tabs").hidden = true; // a aparencia do cursor ainda e so do Windows
     cfg.mode = 0; // os outros modos ainda sao so do Windows
     $("t-admin-l").textContent = "Permissao";
     $("auto-l").textContent = "Iniciar com o Linux";

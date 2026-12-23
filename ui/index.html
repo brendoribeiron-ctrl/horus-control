@@ -11,13 +11,12 @@
 
   <header class="top">
     <div class="brand"><img src="horus.png" alt="" width="26" height="26"><div><b>Horus-control</b><small>por Brendo/Pocoyo</small></div></div>
-    <div class="tick"><small>Modo</small><b id="t-mode">-</b></div>
-    <div class="tick"><small>Porta</small><b id="t-port">-</b></div>
-    <div class="tick"><small>Monitores</small><b id="t-mons">-</b></div>
+    <div class="tick t-wide"><small>Modo</small><b id="t-mode">-</b></div>
+    <nav class="tabs" id="tabs"><button id="tab-main" class="on">Painel</button><button id="tab-mouse">Mouse</button></nav>
     <span class="sep"></span>
     <button class="tick ip" id="t-ip" title="Clique para copiar"><small>IP deste PC</small><b id="t-ipv">-</b></button>
     <div class="tick" id="t-adm"><small id="t-admin-l">Admin</small><b id="t-admin">-</b></div>
-    <div class="tick"><small>Ativo ha</small><b id="t-up">--:--</b></div>
+    <div class="tick t-wide"><small>Ativo ha</small><b id="t-up">--:--</b></div>
     <div class="grow"></div>
     <div class="who"><span class="dot" id="t-dot"></span><div><b id="t-state">PARADO</b><small id="t-sub">-</small></div></div>
     <button class="go" id="go">Iniciar</button>
@@ -25,7 +24,7 @@
     <button class="quit" id="quit" title="Encerra o programa e o motor">Sair</button>
   </header>
 
-  <main class="grid">
+  <main class="grid" id="v-main">
 
     <section class="card status" id="c-status">
       <h2>Status</h2>
@@ -75,7 +74,7 @@
     <section class="card opts">
       <h2>Opcoes</h2>
       <label class="toggle" id="o-two"><input type="checkbox" id="two"><span class="sw"></span>
-        <span><b>Dois cursores</b><small>Mouse do outro PC em vermelho.</small></span></label>
+        <span><b>Dois cursores</b><small>O outro mouse aparece aqui junto.</small></span></label>
       <label class="toggle" id="o-direct"><input type="checkbox" id="direct"><span class="sw"></span>
         <span><b>Clique simultaneo</b><small>Experimental, em botoes comuns.</small></span></label>
       <label class="toggle"><input type="checkbox" id="auto"><span class="sw"></span>
@@ -88,8 +87,15 @@
     </section>
 
   </main>
+
+  <main class="mouse" id="v-mouse" hidden>
+    <section class="card cur" id="cur-red"></section>
+    <section class="card cur" id="cur-own"></section>
+    <input type="file" id="cur-file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,.cur,.ico,.ani" hidden>
+  </main>
   <p class="admin-warn" id="admin-warn" hidden>Sem administrador: janelas de administrador (como o Gerenciador de Tarefas) nao serao controladas. Abra pelo atalho normal e aceite o aviso do Windows.</p>
 </div>
 <script src="app.js"></script>
+<script src="mouse.js"></script>
 </body>
 </html>

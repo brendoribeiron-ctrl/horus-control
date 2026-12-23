@@ -26,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 
+use crate::cursor;
 use crate::geom::*;
 pub use crate::keys::{hk_name, Hk, DEFAULT_HK};
 use crate::net;
@@ -95,6 +96,8 @@ struct State {
     ghost_btns: u32,                // botoes do 2o cursor apertados agora (1 esq, 2 dir, 4 meio)
     main_ov: HWND,                  // desenho do cursor daqui enquanto o real esta emprestado ao vermelho
     hold_hook: Option<HHOOK>,
+    red_hot: (i32, i32), // ponta do cursor do outro PC
+    look_stamp: Option<std::time::SystemTime>, // aparencia (cursor.json) ja desenhada
     cur_hot: (i32, i32), // ponta da seta dentro do desenho (copiada do cursor do Windows)
     main_queue: Vec<(u32, (i32, i32), u32)>, // cliques do seu mouse enquanto o vermelho segura: (mensagem, onde, dado)
     red_queue: Vec<(u32, u16, (i32, i32))>,  // cliques do vermelho enquanto o seu mouse segura: (botoes, dado, onde)
@@ -198,7 +201,7 @@ thread_local! {
         sending: false,
         ctl: Ctl::Local, side: Side::Right, connected: false, mods: (false, false, false),
         pressed: Vec::new(), mouse_hook: None, kb_hook: None, last_seq: 0,
-        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, direct_click: true, direct_down: None, direct_seen: Vec::new(), two_cursors: true, ghost_on: false, ghost_drag: None, ghost_btns: 0, main_ov: HWND::default(), hold_hook: None, cur_hot: (0, 0), main_queue: Vec::new(), red_queue: Vec::new(), origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
+        armed: false, arm_from: None, remote_mons: Vec::new(), layout: None, cfg_stamp: None, layout_rev: 0, incoming: None, last_remote: std::time::Instant::now(), local_acc: (0, std::time::Instant::now()), steering: false, direct_click: true, direct_down: None, direct_seen: Vec::new(), two_cursors: true, ghost_on: false, ghost_drag: None, ghost_btns: 0, main_ov: HWND::default(), hold_hook: None, cur_hot: (0, 0), red_hot: (0, 0), look_stamp: None, main_queue: Vec::new(), red_queue: Vec::new(), origin: (960, 540), pend: (0, 0), last_flush: std::time::Instant::now(), hk: DEFAULT_HK,
     });
 }
 
@@ -270,6 +273,9 @@ pub fn engine_main() -> Result<()> {
         println!("[aviso] SEM SENHA: a conexao nao e protegida. Por seguranca, so aceito PCs da rede local.");
     }
 
+    if std::env::var_os("HORUS_UI").is_some() {
+        cursor::enable_own();
+    }
     unsafe {
         show_cursor();
         let hinst = GetModuleHandleW(None)?;
@@ -369,7 +375,7 @@ pub fn engine_main() -> Result<()> {
                 }
                 let _ = RegisterHotKey(Some(hwnd), 5, to_mod(k_switch.mods), k_switch.vk);
                 if st(|s| s.two_cursors) {
-                    println!("Dois cursores: o mouse do outro PC aparece aqui como um cursor vermelho, e o mouse daqui continua livre.");
+                    println!("Dois cursores: o mouse do outro PC aparece aqui como um 2o cursor, e o mouse daqui continua livre.");
                 }
                 println!(
                     "Link: o outro PC fica no lado {}. Voltar ao PC de origem: {} (ou Ctrl+Alt+End). Alternar de PC: {}. Sair: {}.",
@@ -498,6 +504,10 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
                         if st(|s| s.ghost_on && s.ctl != Ctl::Controlled) {
                             end_ghost("estado de controle mudou");
                         }
+                        if !CURSOR_HIDDEN.load(Ordering::SeqCst) && cursor::stamp() != st(|s| s.look_stamp) {
+                            cursor::apply(); // a aba Mouse mudou a aparencia
+                            refresh_cursors();
+                        }
                         if st(|s| s.ghost_on) {
                             move_overlay(); // mantem o cursor vermelho por cima de janelas que viraram "sempre visivel"
                         }
@@ -570,12 +580,10 @@ unsafe fn hide_cursor() {
     }
 }
 
-/// Devolve as setas normais do sistema. Pode ser chamada sempre (tambem ao abrir e ao sair).
+/// Devolve as setas do sistema (com a aparencia da aba Mouse). Pode ser chamada sempre (tambem ao abrir e ao sair).
 pub fn show_cursor() {
     CURSOR_HIDDEN.store(false, Ordering::SeqCst);
-    unsafe {
-        let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-    }
+    cursor::apply();
 }
 
 // ---------------------------------------------------------------- monitores dos dois PCs
@@ -1223,7 +1231,7 @@ unsafe fn handle_msg(m: Msg) {
                     ghost_release_all();
                     refresh_cursors();
                     st(|s| { s.pos2 = (x, y); s.ghost_on = true; });
-                    println!("[2o cursor] o mouse do outro PC chegou aqui (cursor vermelho)");
+                    println!("[2o cursor] o mouse do outro PC chegou aqui");
                     move_overlay();
                 } else {
                     let _ = SetCursorPos(x, y);
@@ -1266,7 +1274,7 @@ unsafe fn handle_msg(m: Msg) {
                     ghost_release_all();
                     refresh_cursors();
                     st(|s| { s.pos2 = (x, y); s.ghost_on = true; });
-                    println!("[2o cursor] o mouse do outro PC chegou aqui (cursor vermelho)");
+                    println!("[2o cursor] o mouse do outro PC chegou aqui");
                     move_overlay();
                 } else {
                     let _ = SetCursorPos(x, y);
@@ -1918,34 +1926,15 @@ unsafe fn end_ghost(why: &str) {
     }
 }
 
-/// Copia a seta do Windows (o esquema e o tamanho escolhidos pelo usuario) para os dois desenhos:
-/// o do cursor daqui fica igual a ela, e o do 2o cursor fica com o mesmo formato, so que vermelho.
+/// Desenha os dois cursores: o daqui igual a seta que esta no Windows agora, e o do outro PC com a
+/// aparencia escolhida na aba Mouse (cursor.rs).
 unsafe fn paint_cursors(red: HWND, main: HWND) -> bool {
     unsafe {
-        let Some((w, h, hot, px)) = capture_arrow() else { return false };
-        // o vermelho tem o mesmo formato; a cor vai no miolo da seta: num esquema claro (seta
-        // branca) o claro vira vermelho, num escuro (seta preta, como o Modest Dark) o escuro vira
-        let opaque: Vec<&[u8]> = px.chunks(4).filter(|p| p[3] > 200).collect();
-        let avg = opaque.iter().map(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) / 3).sum::<u32>() / opaque.len().max(1) as u32;
-        let dark = avg < 110;
-        let tint = [60.0f32, 50.0, 235.0]; // BGR
-        let tinted: Vec<u8> = px
-            .chunks(4)
-            .flat_map(|p| {
-                let a = p[3] as f32;
-                if a == 0.0 {
-                    return [0, 0, 0, 0];
-                }
-                let c = [p[0] as f32 * 255.0 / a, p[1] as f32 * 255.0 / a, p[2] as f32 * 255.0 / a];
-                let t = (c[0] + c[1] + c[2]) / (3.0 * 255.0);
-                let k = if dark { 1.0 - t } else { t }; // quanto deste pixel e miolo
-                let mix = |i: usize| ((tint[i] * (if dark { 1.0 } else { t }) * k + c[i] * (1.0 - k)) * a / 255.0).min(255.0) as u8;
-                [mix(0), mix(1), mix(2), p[3]]
-            })
-            .collect();
-        let ok = put_layered(red, w, h, &tinted) && put_layered(main, w, h, &px);
+        let stamp = cursor::stamp();
+        let (Some(r), Some(m)) = (cursor::picture(false), cursor::capture(32512)) else { return false };
+        let ok = put_layered(red, r.w, r.h, &r.px) && put_layered(main, m.w, m.h, &m.px);
         if ok {
-            st(|s| s.cur_hot = hot);
+            st(|s| { s.red_hot = r.hot; s.cur_hot = m.hot; s.look_stamp = stamp; });
         }
         ok
     }
@@ -1961,76 +1950,10 @@ unsafe fn refresh_cursors() {
     }
 }
 
-/// Seta normal do Windows como pixels BGRA pre-multiplicados: desenha em fundo preto e em
-/// fundo branco e tira a transparencia da diferenca (funciona com qualquer tipo de cursor).
-unsafe fn capture_arrow() -> Option<(i32, i32, (i32, i32), Vec<u8>)> {
-    unsafe {
-        let cur = LoadCursorW(None, IDC_ARROW).ok()?;
-        let icon = HICON(cur.0);
-        let mut ii = ICONINFO::default();
-        GetIconInfo(icon, &mut ii).ok()?;
-        let color = !ii.hbmColor.is_invalid();
-        let mut bm = BITMAP::default();
-        let src = if color { ii.hbmColor } else { ii.hbmMask };
-        GetObjectW(src.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _));
-        if !ii.hbmColor.is_invalid() { let _ = DeleteObject(ii.hbmColor.into()); }
-        if !ii.hbmMask.is_invalid() { let _ = DeleteObject(ii.hbmMask.into()); }
-        let (w, h) = (bm.bmWidth, if color { bm.bmHeight } else { bm.bmHeight / 2 });
-        if w <= 0 || h <= 0 || w > 256 || h > 256 {
-            return None;
-        }
-        let render = |bg: u8| -> Option<Vec<u8>> {
-            let (dc, bmp, bits) = new_dib(w, h)?;
-            std::ptr::write_bytes(bits, bg, (w * h * 4) as usize);
-            let ok = DrawIconEx(dc, 0, 0, icon, w, h, 0, None, DI_NORMAL).is_ok();
-            let _ = GdiFlush();
-            let out = std::slice::from_raw_parts(bits, (w * h * 4) as usize).to_vec();
-            let _ = DeleteDC(dc);
-            let _ = DeleteObject(bmp.into());
-            ok.then_some(out)
-        };
-        let black = render(0)?;
-        let white = render(255)?;
-        let mut px = vec![0u8; black.len()];
-        for i in (0..px.len()).step_by(4) {
-            let diff = (0..3).map(|c| white[i + c] as i32 - black[i + c] as i32).sum::<i32>() / 3;
-            let a = (255 - diff).clamp(0, 255) as u8;
-            px[i] = black[i].min(a);
-            px[i + 1] = black[i + 1].min(a);
-            px[i + 2] = black[i + 2].min(a);
-            px[i + 3] = a;
-        }
-        if px.chunks(4).all(|p| p[3] == 0) {
-            return None; // seta vazia (por exemplo, trocada pela transparente)
-        }
-        Some((w, h, (ii.xHotspot as i32, ii.yHotspot as i32), px))
-    }
-}
-
-/// DIB de 32 bits de cima para baixo, ja selecionado num DC proprio.
-unsafe fn new_dib(w: i32, h: i32) -> Option<(HDC, HBITMAP, *mut u8)> {
-    unsafe {
-        let dc = CreateCompatibleDC(None);
-        let mut bi = BITMAPINFO::default();
-        bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        bi.bmiHeader.biWidth = w;
-        bi.bmiHeader.biHeight = -h;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(bmp) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(dc);
-            return None;
-        };
-        SelectObject(dc, bmp.into());
-        Some((dc, bmp, bits as *mut u8))
-    }
-}
-
 /// Poe os pixels (BGRA pre-multiplicados) na janela transparente, com transparencia suave.
 unsafe fn put_layered(hwnd: HWND, w: i32, h: i32, px: &[u8]) -> bool {
     unsafe {
-        let Some((dc, bmp, bits)) = new_dib(w, h) else { return false };
+        let Some((dc, bmp, bits)) = cursor::new_dib(w, h) else { return false };
         std::ptr::copy_nonoverlapping(px.as_ptr(), bits, px.len());
         let size = SIZE { cx: w, cy: h };
         let zero = POINT { x: 0, y: 0 };
@@ -2045,7 +1968,7 @@ unsafe fn put_layered(hwnd: HWND, w: i32, h: i32, px: &[u8]) -> bool {
 unsafe fn move_overlay() {
     unsafe {
         let (ov, p) = st(|s| (s.overlay, s.pos2));
-        let hot = st(|s| s.cur_hot);
+        let hot = st(|s| s.red_hot);
         let _ = SetWindowPos(ov, Some(HWND_TOPMOST), p.0 - hot.0, p.1 - hot.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }
