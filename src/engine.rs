@@ -1279,6 +1279,7 @@ unsafe fn handle_msg(m: Msg) {
                 st(|s| { s.connected = true; s.armed = false; s.arm_from = None; });
                 println!("[rede] pareado com o outro PC");
                 net::send(&Msg::Name(crate::discovery::computer_name()));
+                crate::wake::tell();
                 if mode == Mode::Link {
                     net::send(&Msg::Monitors(own_monitors()));
                     if st(|s| s.locked) {
@@ -1334,6 +1335,7 @@ unsafe fn handle_msg(m: Msg) {
                 }
             }
             Msg::Name(n) => println!("@peer {n}"),
+            Msg::Macs(f, list) => crate::wake::heard(f, &list),
             Msg::Lock(on) if mode == Mode::Link => set_lock(on, false),
             Msg::Monitors(list) if mode == Mode::Link => {
                 let n = list.len();

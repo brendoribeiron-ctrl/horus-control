@@ -122,7 +122,7 @@ fn shout(from: Ipv4Addr, to: &[Ipv4Addr], msg: &str) {
 }
 
 /// Broadcast da rede desta placa (a maioria das redes de casa e /24).
-fn subnet_broadcast(ip: Ipv4Addr) -> Ipv4Addr {
+pub fn subnet_broadcast(ip: Ipv4Addr) -> Ipv4Addr {
     let o = ip.octets();
     Ipv4Addr::new(o[0], o[1], o[2], 255)
 }

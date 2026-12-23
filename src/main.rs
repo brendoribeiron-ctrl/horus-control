@@ -25,6 +25,7 @@ mod range;
 mod secret;
 mod ui;
 mod updater;
+mod wake;
 
 #[cfg(windows)]
 use windows::Win32::Foundation::*;

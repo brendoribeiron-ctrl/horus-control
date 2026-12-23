@@ -519,6 +519,7 @@ fn handle(m: Msg) {
             st(|s| s.connected = true);
             println!("[rede] pareado com o outro PC");
             net::send(&Msg::Name(crate::discovery::computer_name()));
+            crate::wake::tell();
             net::send(&Msg::Monitors(st(|s| s.own.clone())));
             if peer != side.opposite_id() {
                 println!(
@@ -547,6 +548,7 @@ fn handle(m: Msg) {
             }
         }
         Msg::Name(n) => println!("@peer {n}"),
+        Msg::Macs(f, list) => crate::wake::heard(f, &list),
         Msg::Lock(on) => {
             st(|s| s.locked = on);
             println!("@lock {}", on as u8);

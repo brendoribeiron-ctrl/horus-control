@@ -46,6 +46,7 @@ pub enum Msg {
     Layout(i32, i32),     // onde fica a origem da tela de quem RECEBE, nas coordenadas de quem manda
     Lock(bool),           // borda travada: o cursor nao troca de PC pela borda
     Name(String),         // nome deste PC (para reconectar nele depois)
+    Macs(u8, Vec<[u8; 6]>), // placas de rede de quem manda (para ligar este PC pela rede)
     // eventos internos (nao vao pela rede)
     Connected(u8),
     Disconnected,
@@ -90,6 +91,7 @@ impl Msg {
             Msg::LeaveAt(x, y) => { v.push(19); v.extend(x.to_le_bytes()); v.extend(y.to_le_bytes()); }
             Msg::Layout(x, y) => { v.push(21); v.extend(x.to_le_bytes()); v.extend(y.to_le_bytes()); }
             Msg::Lock(on) => { v.push(22); v.push(*on as u8); }
+            Msg::Macs(f, list) => { v.push(24); v.push(*f); list.iter().for_each(|m| v.extend(m)); }
             Msg::Name(n) => { v.push(23); v.extend(n.as_bytes()); }
             Msg::Monitors(list) => {
                 v.push(20);
@@ -154,6 +156,7 @@ impl Msg {
             18 => Msg::EnterAt(i32at(1)?, i32at(5)?),
             19 => Msg::LeaveAt(i32at(1)?, i32at(5)?),
             21 => Msg::Layout(i32at(1)?, i32at(5)?),
+            24 => Msg::Macs(*b.get(1)?, b[2..].chunks_exact(6).take(8).filter_map(|m| m.try_into().ok()).collect()),
             22 => Msg::Lock(*b.get(1)? != 0),
             23 => Msg::Name(crate::discovery::clean(&String::from_utf8_lossy(&b[1..]), 40)),
             20 => {

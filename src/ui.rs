@@ -163,6 +163,7 @@ struct Cfg {
     pass_lost: bool,  // havia senha gravada, mas ela nao abre nesta conta do Windows
     reconnect: bool,  // ao abrir, volta sozinho ao ultimo PC
     last: String,     // nome do ultimo PC pareado ("?" = versao antiga, que nao diz o nome)
+    macs: String,     // placas de rede do ultimo PC (para liga-lo pela rede)
     lock_full: bool,  // trava a borda com algo em tela cheia
 }
 
@@ -171,7 +172,7 @@ impl Default for Cfg {
         Cfg {
             mode: 0, ip: String::new(), port: "7777".into(), pass: String::new(), side: 1, auto: false, two: true, direct: true,
             remote: String::new(), layout: None, rev: 0, net: String::new(), hk: DEFAULT_HK,
-            pass_lost: false, reconnect: true, last: String::new(), lock_full: false,
+            pass_lost: false, reconnect: true, last: String::new(), macs: String::new(), lock_full: false,
         }
     }
 }
@@ -202,6 +203,7 @@ impl Cfg {
                 }
                 "reconnect" => c.reconnect = v != "0",
                 "last_peer" => c.last = v.into(),
+                "last_macs" => c.macs = crate::wake::clean(v),
                 "lock_full" => c.lock_full = v == "1",
                 "side" => c.side = v.parse::<u8>().unwrap_or(1).min(3),
                 "auto" => c.auto = v == "1",
@@ -256,7 +258,7 @@ impl Cfg {
             self.mode, self.ip, self.port, crate::secret::line(&self.pass, self.pass_lost), self.side, self.auto as u8, self.two as u8, self.direct as u8
         );
         t += &format!("net={}\n", self.net);
-        t += &format!("reconnect={}\nlast_peer={}\nlock_full={}\n", self.reconnect as u8, self.last, self.lock_full as u8);
+        t += &format!("reconnect={}\nlast_peer={}\nlast_macs={}\nlock_full={}\n", self.reconnect as u8, self.last, self.macs, self.lock_full as u8);
         t += &format!("remote_mons={}\n", self.remote);
         if let Some((x, y)) = self.layout {
             t += &format!("layout={x},{y}\n");
@@ -584,6 +586,8 @@ struct CfgDto {
     #[serde(default)]
     last: String,
     #[serde(default)]
+    macs: String,
+    #[serde(default)]
     lock_full: bool,
 }
 
@@ -601,7 +605,7 @@ impl CfgDto {
             net: c.net.clone(),
             rev: c.rev,
             hk: c.hk.iter().map(|h| HkDto { mods: h.mods, vk: h.vk }).collect(),
-            pass_lost: c.pass_lost, reconnect: c.reconnect, last: c.last.clone(), lock_full: c.lock_full,
+            pass_lost: c.pass_lost, reconnect: c.reconnect, last: c.last.clone(), macs: c.macs.clone(), lock_full: c.lock_full,
         }
     }
     fn to_cfg(&self) -> Cfg {
@@ -619,7 +623,7 @@ impl CfgDto {
             net: crate::range::Range::parse(&self.net).ok().flatten().map(|r| r.to_string()).unwrap_or_default(),
             rev: self.rev,
             hk,
-            pass_lost: self.pass_lost, reconnect: self.reconnect, last: crate::discovery::clean(&self.last, 40), lock_full: self.lock_full,
+            pass_lost: self.pass_lost, reconnect: self.reconnect, last: crate::discovery::clean(&self.last, 40), macs: crate::wake::clean(&self.macs), lock_full: self.lock_full,
         }
     }
 }
@@ -708,6 +712,12 @@ struct PeersDto {
 #[tauri::command]
 fn peers() -> PeersDto {
     PeersDto { list: crate::discovery::peers(), listening: crate::discovery::listening(), outside: crate::discovery::outside() }
+}
+
+/// Liga o outro PC pela rede (Wake-on-LAN).
+#[tauri::command]
+async fn wake(macs: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || crate::wake::send(&macs)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1009,7 +1019,7 @@ pub fn run() {
     crate::engine::show_cursor();
     let hidden = std::env::args().any(|a| a == "--autostart") && config_path().exists();
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![init, local_ip, net_range, peers, monitors, grant_input, cursor_get, cursor_set, cursor_image, cursor_pack_add, cursor_pack_remove, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
+        .invoke_handler(tauri::generate_handler![init, local_ip, net_range, peers, wake, monitors, grant_input, cursor_get, cursor_set, cursor_image, cursor_pack_add, cursor_pack_remove, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
             if let Some(c) = Cfg::load() {

@@ -319,6 +319,7 @@ async function begin(auto) {
 
 async function end() {
   await invoke("stop");
+  wokeAt = 0;
   follow = linked = locked = false;
   running = false;
   startedAt = 0;
@@ -346,17 +347,21 @@ function onLine(line) {
     return;
   }
   if (line.startsWith("@lock ")) { locked = line.endsWith("1"); render(); return; }
+  if (line.startsWith("@macs ")) { cfg.macs = line.slice(6).trim(); save(); return; }
   if (line.startsWith("@peer ")) { cfg.last = line.slice(6).trim() || "?"; save(); render(); return; }
   log(line);
   const who = lastName() || "o outro PC";
   if (line.includes("pareado")) {
     linked = true;
     follow = cfg.reconnect;
+    wokeAt = 0;
+    cfg.macs = "";
     cfg.last = "?"; // o nome vem logo depois (as versoes antigas nao mandam)
     save();
   } else if (line.includes("[rede] desconectado")) { linked = false; downAt = Date.now(); }
   // esperando sozinho o outro PC abrir: ele nao responder ainda e normal, nao e falha
-  if (follow && !linked && /recusou a conexao|Sem resposta de|inalcancavel/.test(line)) setStatus("wait", "Procurando", `Conecta assim que ${who} abrir o Horus.`);
+  if (wokeAt && !linked && /recusou a conexao|Sem resposta de|inalcancavel|aguardando conexao/.test(line)) wakeStatus();
+  else if (follow && !linked && /recusou a conexao|Sem resposta de|inalcancavel/.test(line)) setStatus("wait", "Procurando", `Conecta assim que ${who} abrir o Horus.`);
   else if (follow && !linked && line.includes("aguardando conexao")) setStatus("wait", "Aguardando", `Conecta assim que ${who} abrir o Horus.`);
   else if (line.startsWith("[erro] ")) setStatus("err", "Falha", line.slice(7));
   else if (line.includes("pareado")) setStatus("ok", "Conectado", "Pareado com o outro PC.");
@@ -470,10 +475,11 @@ async function refreshPeers() {
   try { r = await invoke("peers"); } catch (e) { return; }
   peerList = r.list;
   chase();
+  wakeCheck();
   const box = $("peers");
   // conectado: a lista some (nao precisa mais) e o status volta a ter o espaco todo
   const show = cfg.mode !== 3 && st.kind !== "ok" && st.kind !== "ctl";
-  const key = JSON.stringify([r, cfg.mode, cfg.net, cfg.ip, cfg.port, running, show]);
+  const key = JSON.stringify([r, cfg.mode, cfg.net, cfg.ip, cfg.port, running, show, canWake()]);
   if (box.dataset.key === key) return;
   box.dataset.key = key;
   box.innerHTML = "";
@@ -483,13 +489,21 @@ async function refreshPeers() {
     box.innerHTML = '<span class="hint">Busca de PCs indisponivel (porta 47777 ocupada).</span>';
     return;
   }
-  if (!peerList.length) {
+  if (show && canWake()) {
+    const row = document.createElement("div");
+    row.className = "peer";
+    row.innerHTML = '<div class="pi"><b></b><small>fora da rede</small></div><button title="Liga o PC pela rede (Wake-on-LAN)">Ligar</button>';
+    row.querySelector("b").textContent = lastName();
+    row.lastChild.onclick = wakePeer;
+    box.appendChild(row);
+    $("c-status").classList.add("has-peers");
+  } else if (!peerList.length) {
     box.innerHTML = '<span class="hint"></span>';
     box.firstChild.textContent = r.outside ? `${r.outside} PC(s) fora da faixa ${cfg.net}. Troque a faixa em Conexao.`
       : cfg.net ? `Procurando na faixa ${cfg.net}...` : "Procurando PCs na rede... abra o Horus no outro PC.";
     return;
   }
-  for (const p of peerList.slice(0, 2)) {
+  for (const p of peerList.slice(0, canWake() ? 1 : 2)) {
     const row = document.createElement("div");
     row.className = "peer";
     const info = document.createElement("div");
@@ -512,6 +526,26 @@ async function refreshPeers() {
     row.append(info, b);
     box.appendChild(row);
   }
+}
+
+// ---------- ligar o outro PC pela rede (Wake-on-LAN)
+let wokeAt = 0; // quando o pedido foi mandado (0 = nenhum esperando)
+const canWake = () => !linked && !!lastName() && !!cfg.macs && !peerList.some((p) => p.name === cfg.last);
+const wakeStatus = () => setStatus("wait", "Ligando", `Pedi para ${lastName()} ligar. Conecta quando o Horus abrir la.`);
+async function wakePeer() {
+  try { await invoke("wake", { macs: cfg.macs }); } catch (e) { setStatus("err", "Nao liguei", String(e)); return; }
+  log("[ui] pedido para ligar " + lastName() + " mandado na rede", "me");
+  wokeAt = Date.now();
+  if (!running && !cfg.pass_lost) await begin(true);
+  if (st.kind !== "err") wakeStatus();
+}
+function wakeCheck() {
+  if (!wokeAt) return;
+  if (peerList.some((p) => p.name === cfg.last)) { wokeAt = 0; return; }
+  if (Date.now() - wokeAt < 180000) return;
+  wokeAt = 0;
+  log(`[aviso] ${lastName()} nao apareceu em 3 minutos. Confira nele: Wake-on-LAN na BIOS, permissao da placa de rede, cabo de rede, e se o Horus abre junto com o sistema.`);
+  setStatus("wait", "Nao apareceu", `${lastName()} nao respondeu. Veja o registro.`);
 }
 
 // Conectar sozinho: acha o ultimo PC pelo nome, mesmo que o IP dele tenha mudado, e evita que os dois

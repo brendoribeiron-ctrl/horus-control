@@ -82,6 +82,17 @@ Com a opção *Travar em tela cheia*, a borda trava sozinha enquanto a janela em
 dois. O outro PC é achado pelo nome, mesmo que o IP mude. *Parar* vale até abrir o programa de novo; para não
 conectar mais ao abrir, desligue em Opções. Os dois PCs precisam da versão 0.10 ou mais nova.
 
+**Ligar o outro PC pela rede (Wake-on-LAN):** depois de conectar uma vez com a versão 0.10, quando o outro PC
+sai da rede aparece o botão *Ligar* no cartão **Status**. O Horus só faz o pedido; quem liga é a placa de rede
+do outro PC, e nele é preciso:
+
+1. Na BIOS/UEFI, ativar *Wake on LAN* (também aparece como *Power On By PCI-E* ou *Resume by LAN*) e desativar *ErP*.
+2. No Windows, em Gerenciador de Dispositivos > placa de rede: na aba *Gerenciamento de Energia*, permitir que
+   o dispositivo acorde o computador; na aba *Avançado*, ativar *Wake on Magic Packet*.
+3. Se funcionar suspenso mas não desligado, desativar a *Inicialização rápida* do Windows.
+4. Usar cabo de rede (no Wi-Fi raramente funciona) e estar na mesma rede local.
+5. Para conectar sem mexer nele, deixar *Iniciar com o Windows* ligado. O Horus abre depois do login.
+
 **Conexão estável:** batimento a cada 1 s (queda detectada em ~6 s, com o motivo no registro e
 reconexão automática), envio em fila separada (rede lenta nunca trava mouse/teclado) e vigia que
 libera o mouse/teclado se o programa travar.
