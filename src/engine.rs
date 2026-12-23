@@ -558,7 +558,7 @@ fn entry_point(side: Side, ratio: u16) -> (i32, i32) {
 
 // ---------------------------------------------------------------- esconder o cursor
 
-const CURSOR_IDS: [u32; 14] = [32512, 32513, 32514, 32515, 32516, 32640, 32641, 32642, 32643, 32644, 32645, 32646, 32648, 32649];
+const CURSOR_IDS: [u32; 16] = [32650, 32651, 32512, 32513, 32514, 32515, 32516, 32640, 32641, 32642, 32643, 32644, 32645, 32646, 32648, 32649];
 static CURSOR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Enquanto o mouse esta no outro PC, o cursor daqui some (troca as setas do sistema por uma

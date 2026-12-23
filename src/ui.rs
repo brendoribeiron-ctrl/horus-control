@@ -695,13 +695,15 @@ struct CursorDto {
     defaults: crate::cursor::Looks,
     images: [bool; 2],            // ha imagem guardada: outro PC, este PC
     pics: [Option<PicDto>; 2],    // como cada cursor fica
+    sheets: [Vec<(&'static str, PicDto)>; 2], // todas as formas do pacote
+    schemes: Vec<crate::pack::Item>,
 }
 
 #[cfg(windows)]
 fn cursor_dto() -> CursorDto {
     use crate::cursor::*;
-    let pic = |own| {
-        picture(own).map(|p| PicDto {
+    let dto = |p: Pic| {
+        PicDto {
             w: p.w,
             h: p.h,
             hot: [p.hot.0, p.hot.1],
@@ -710,9 +712,11 @@ fn cursor_dto() -> CursorDto {
                 let f = |v: u8| if a == 0 { 0 } else { (v as u32 * 255 / a).min(255) as u8 };
                 [f(c[2]), f(c[1]), f(c[0]), c[3]]
             }).collect(),
-        })
+        }
     };
-    CursorDto { looks: load(), defaults: Looks::default(), images: [has_image(false), has_image(true)], pics: [pic(false), pic(true)] }
+    let pic = |own| picture(own).map(dto);
+    let sheet = |own| sheet(own).into_iter().map(|(n, p)| (n, dto(p))).collect();
+    CursorDto { looks: load(), defaults: Looks::default(), images: [has_image(false), has_image(true)], pics: [pic(false), pic(true)], sheets: [sheet(false), sheet(true)], schemes: crate::pack::list() }
 }
 
 #[cfg(windows)]
@@ -741,6 +745,45 @@ fn cursor_image(own: bool, w: u32, h: u32, rgba: Vec<u8>, hot: [u8; 2]) -> Resul
     cursor_set(l)
 }
 
+/// Abre a janela para escolher um pacote de cursores, adiciona e passa a usar. None = cancelou.
+#[cfg(windows)]
+#[tauri::command]
+async fn cursor_pack_add(own: bool) -> Result<Option<CursorDto>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(p) = crate::pack::pick() else { return Ok(None) };
+        let id = crate::pack::import(&p)?;
+        let mut l = crate::cursor::load();
+        let k = if own { &mut l.own } else { &mut l.red };
+        k.kind = "scheme".into();
+        k.scheme = id;
+        cursor_set(l).map(Some)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Remove um pacote adicionado; quem o usava volta ao padrao.
+#[cfg(windows)]
+#[tauri::command]
+fn cursor_pack_remove(id: String) -> Result<CursorDto, String> {
+    crate::pack::remove(&id)?;
+    let mut l = crate::cursor::load();
+    let d = crate::cursor::Looks::default();
+    if l.red.scheme == id { l.red = d.red; }
+    if l.own.scheme == id { l.own = d.own; }
+    cursor_set(l)
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn cursor_pack_add() -> Result<(), String> {
+    Err("so no Windows".into())
+}
+#[cfg(not(windows))]
+#[tauri::command]
+fn cursor_pack_remove() -> Result<(), String> {
+    Err("so no Windows".into())
+}
 #[cfg(not(windows))]
 #[tauri::command]
 fn cursor_get() -> Result<(), String> {
@@ -856,7 +899,7 @@ pub fn run() {
     crate::engine::show_cursor();
     let hidden = std::env::args().any(|a| a == "--autostart") && config_path().exists();
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![init, local_ip, net_range, peers, monitors, grant_input, cursor_get, cursor_set, cursor_image, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
+        .invoke_handler(tauri::generate_handler![init, local_ip, net_range, peers, monitors, grant_input, cursor_get, cursor_set, cursor_image, cursor_pack_add, cursor_pack_remove, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
             if let Some(c) = Cfg::load() {

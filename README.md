@@ -90,6 +90,9 @@ usar so ela, e conexoes vindas de outras faixas sao recusadas. **Outra...** acei
 Muda a aparencia do cursor do outro PC (quando ele aparece aqui) e do cursor deste PC:
 
 - **Cor:** pinta a seta do seu esquema do Windows, na cor que voce escolher.
+- **Pacote:** troca todas as formas (seta, link, texto, ocupado...), como os esquemas do Windows. Lista os
+  que ja estao instalados e aceita pacotes baixados: em **Pacote > Adicionar**, escolha o arquivo `.inf` ou
+  qualquer cursor da pasta (extraia o .zip antes). Nada e instalado no Windows.
 - **Imagem:** usa uma foto ou desenho seu (PNG, JPG, GIF, WEBP, BMP, ICO) ou um cursor pronto (CUR, ANI).
   Clique no desenho para escolher a ponta do clique. GIF e ANI ficam parados, no primeiro quadro.
 - **Tamanho:** de 50% a 400%.

@@ -19,6 +19,8 @@ mod geom;
 mod gui;
 mod keys;
 mod net;
+#[cfg(windows)]
+mod pack;
 mod range;
 mod ui;
 mod updater;

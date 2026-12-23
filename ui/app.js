@@ -187,6 +187,7 @@ function startDrag(e) {
 }
 
 // ---------- desenho geral
+let drawTurn = 0;
 async function render() {
   const m = cfg.mode;
   $("t-mode").textContent = MODES[m][0];
@@ -226,8 +227,12 @@ async function render() {
   $("direct").checked = cfg.direct;
   $("auto").checked = cfg.auto;
 
+  // os nomes vem antes: dois desenhos ao mesmo tempo misturariam as linhas
+  const turn = ++drawTurn;
+  const names = await Promise.all(cfg.hk.map((h) => invoke("key_name", h)));
+  if (turn !== drawTurn) return;
   const hks = $("hks");
-  hks.innerHTML = "";
+  hks.replaceChildren();
   for (let i = 0; i < 5; i++) {
     const row = document.createElement("div");
     row.className = "hk";
@@ -235,9 +240,10 @@ async function render() {
     label.textContent = HK_ROWS[i];
     const b = document.createElement("button");
     b.className = capture === i ? "listen" : "";
-    b.textContent = capture === i ? "Aperte a tecla..." : await invoke("key_name", cfg.hk[i]);
+    b.textContent = capture === i ? "Aperte a tecla..." : names[i];
     b.onclick = () => { capture = i; hint(""); render().then(() => hks.children[i].lastChild.focus()); };
-    b.onblur = () => { if (capture === i) { capture = null; render(); } };
+    // so vale sair do botao que ainda esta na tela (redesenhar tambem tira o foco)
+    b.onblur = () => { if (capture === i && b.isConnected && b.className === "listen") { capture = null; render(); } };
     b.onkeydown = (e) => onKey(e, i);
     row.append(label, b);
     hks.appendChild(row);

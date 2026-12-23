@@ -23,10 +23,12 @@ const TINTED: [u32; 8] = [ARROW, 32642, 32643, 32644, 32645, 32646, 32649, 32651
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Look {
-    pub kind: String,   // "win" (como no Windows), "color" ou "image"
+    pub kind: String,   // "win" (como no Windows), "color", "scheme" (pacote) ou "image"
     pub color: [u8; 3], // RGB
     pub size: u32,      // % do cursor do Windows
     pub hot: [u8; 2],   // ponta do clique na imagem, em % da largura e da altura
+    #[serde(default)]
+    pub scheme: String, // pacote de cursores (pack.rs)
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -38,8 +40,8 @@ pub struct Looks {
 impl Default for Looks {
     fn default() -> Self {
         Looks {
-            red: Look { kind: "color".into(), color: [235, 50, 60], size: 100, hot: [0, 0] },
-            own: Look { kind: "win".into(), color: [79, 140, 255], size: 100, hot: [0, 0] },
+            red: Look { kind: "color".into(), color: [235, 50, 60], size: 100, hot: [0, 0], scheme: String::new() },
+            own: Look { kind: "win".into(), color: [79, 140, 255], size: 100, hot: [0, 0], scheme: String::new() },
         }
     }
 }
@@ -177,6 +179,11 @@ fn resize(p: &Pic, w: i32, h: i32) -> Pic {
 /// Aplica a aparencia a uma seta do Windows (`base`).
 fn dress(l: &Look, own: bool, base: &Pic) -> Pic {
     let pct = l.size.clamp(50, 400) as i32;
+    if l.kind == "scheme" {
+        if let Some(p) = scheme_files(l).first().and_then(|f| file_pic(&f.2, base.w * pct / 100)) {
+            return p;
+        }
+    }
     if l.kind == "image" {
         if let Some(img) = load_image(own) {
             // a imagem cabe no quadrado da seta, sem esticar
@@ -199,8 +206,32 @@ fn dress(l: &Look, own: bool, base: &Pic) -> Pic {
 /// Seta do sistema como esta agora: desenha em fundo preto e em fundo branco e tira a
 /// transparencia da diferenca (funciona com qualquer tipo de cursor).
 pub fn capture(id: u32) -> Option<Pic> {
+    unsafe { draw(LoadCursorW(None, PCWSTR(id as usize as *const u16)).ok()?) }
+}
+
+/// Abre um .cur ou .ani no tamanho pedido (os animados continuam animados).
+fn load_file(p: &std::path::Path, size: i32) -> Option<HCURSOR> {
+    let size = size.clamp(8, MAX);
+    let name = windows::core::HSTRING::from(p.as_os_str());
+    unsafe { LoadImageW(None, &name, IMAGE_CURSOR, size, size, LR_LOADFROMFILE).ok().map(|h| HCURSOR(h.0)) }
+}
+
+fn file_pic(p: &std::path::Path, size: i32) -> Option<Pic> {
+    let c = load_file(p, size)?;
+    let pic = draw(c);
+    unsafe { let _ = DestroyCursor(c); }
+    pic
+}
+
+/// Formas do pacote escolhido; vazio se ele sumiu ou nao tem a seta normal.
+fn scheme_files(l: &Look) -> Vec<(u32, &'static str, std::path::PathBuf)> {
+    let f = crate::pack::files(&l.scheme);
+    if f.first().is_some_and(|f| f.0 == ARROW) { f } else { Vec::new() }
+}
+
+/// Desenho (primeiro quadro) de um cursor.
+fn draw(cur: HCURSOR) -> Option<Pic> {
     unsafe {
-        let cur = LoadCursorW(None, PCWSTR(id as usize as *const u16)).ok()?;
         let icon = HICON(cur.0);
         let mut ii = ICONINFO::default();
         GetIconInfo(icon, &mut ii).ok()?;
@@ -294,8 +325,10 @@ static OWN_ON: AtomicBool = AtomicBool::new(false);
 /// Setas ja prontas, para nao desenhar tudo a cada volta do cursor.
 struct Ready {
     stamp: Option<SystemTime>,
+    pct: i32,
     arrow: Option<Pic>, // seta original do Windows
     set: Vec<(u32, Pic)>,
+    files: Vec<(u32, std::path::PathBuf)>, // pacote: abre de novo a cada vez, para manter a animacao
 }
 static READY: Mutex<Option<Ready>> = Mutex::new(None);
 
@@ -348,18 +381,27 @@ pub fn apply() {
         let l = load().own;
         // agora as setas sao as originais: e a hora de copiar
         let arrow = capture(ARROW);
-        let set = if l.kind == "image" && has_image(true) {
+        let files: Vec<_> = if l.kind == "scheme" { scheme_files(&l).into_iter().map(|f| (f.0, f.2)).collect() } else { Vec::new() };
+        let set = if !files.is_empty() {
+            Vec::new()
+        } else if l.kind == "image" && has_image(true) {
             arrow.iter().map(|a| (ARROW, dress(&l, true, a))).collect()
         } else if l.kind == "color" || l.size != 100 {
             TINTED.iter().filter_map(|&id| capture(id).map(|p| (id, dress(&l, true, &p)))).collect()
         } else {
             Vec::new()
         };
-        *g = Some(Ready { stamp: now, arrow, set });
+        *g = Some(Ready { stamp: now, arrow, set, files, pct: l.size.clamp(50, 400) as i32 });
     }
     if let Some(r) = g.as_ref() {
         for (id, p) in &r.set {
             unsafe { set_system(*id, p) };
+        }
+        let size = r.arrow.as_ref().map_or(32, |a| a.w) * r.pct / 100;
+        for (id, p) in &r.files {
+            if let Some(c) = load_file(p, size) {
+                unsafe { let _ = SetSystemCursor(c, SYSTEM_CURSOR_ID(*id)); } // o Windows fica com o cursor
+            }
         }
     }
 }
@@ -367,7 +409,7 @@ pub fn apply() {
 /// Seta original do Windows, mesmo com o cursor deste PC mudado.
 fn original_arrow() -> Option<Pic> {
     if let Some(r) = READY.lock().unwrap().as_ref() {
-        if !r.set.is_empty() {
+        if !r.set.is_empty() || !r.files.is_empty() {
             return r.arrow.clone();
         }
     }
@@ -378,6 +420,16 @@ fn original_arrow() -> Option<Pic> {
 pub fn picture(own: bool) -> Option<Pic> {
     let l = load();
     Some(dress(if own { &l.own } else { &l.red }, own, &original_arrow()?))
+}
+
+/// Todas as formas do pacote, para mostrar na tela: (nome, desenho). Vazio se nao for pacote.
+pub fn sheet(own: bool) -> Vec<(&'static str, Pic)> {
+    let l = load();
+    let l = if own { l.own } else { l.red };
+    if l.kind != "scheme" {
+        return Vec::new();
+    }
+    scheme_files(&l).iter().filter_map(|f| file_pic(&f.2, 32 * l.size.clamp(50, 200) as i32 / 100).map(|p| (f.1, p))).collect()
 }
 
 #[cfg(test)]

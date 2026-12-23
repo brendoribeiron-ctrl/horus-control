@@ -1,9 +1,11 @@
 // Aba Mouse do Horus-control - feito por Brendo/Pocoyo. Aparencia dos cursores (src/cursor.rs).
 const CUR = [
-  { key: "red", own: false, title: "Mouse do outro PC", kinds: [["color", "Cor"], ["image", "Imagem"]],
-    note: "O cursor do outro PC quando ele aparece nesta tela." },
-  { key: "own", own: true, title: "Mouse deste PC", kinds: [["win", "Do Windows"], ["color", "Cor"], ["image", "Imagem"]],
-    note: "So enquanto o Horus esta aberto. Ao sair, volta o cursor do Windows." },
+  { key: "red", own: false, title: "Mouse do outro PC", kinds: [["color", "Cor"], ["scheme", "Pacote"], ["image", "Imagem"]],
+    note: "O cursor do outro PC quando ele aparece nesta tela.",
+    packNote: "O cursor do outro PC usa a seta normal do pacote, parada." },
+  { key: "own", own: true, title: "Mouse deste PC", kinds: [["win", "Do Windows"], ["color", "Cor"], ["scheme", "Pacote"], ["image", "Imagem"]],
+    note: "So enquanto o Horus esta aberto. Ao sair, volta o cursor do Windows.",
+    packNote: "Troca todas as formas, com animacao. Ao sair do Horus, volta o cursor do Windows." },
 ];
 const SWATCHES = ["#eb323c", "#ff8a1f", "#ffd21f", "#35c759", "#1fc8d2", "#4f8cff", "#a259ff", "#ff5fb0"];
 const IMG_MAX = 128;
@@ -37,6 +39,7 @@ function applyCursors() {
     try {
       const r = await invoke("cursor_set", { looks: curs.looks });
       curs.images = r.images;
+      curs.sheets = r.sheets;
       curs.pics = r.pics; // looks fica o da tela: pode ter mudado enquanto gravava
       CUR.forEach((_, i) => drawPic(i));
     } catch (e) { log("[erro] cursores: " + e); }
@@ -76,6 +79,10 @@ function buildCard(i) {
     const b = el("button", look.kind === k ? "on" : "", name);
     b.onclick = () => {
       if (k === "image" && !curs.images[i]) { chooseImage(i); return; }
+      if (k === "scheme" && !curs.schemes.some((s) => s.id === look.scheme)) {
+        if (!curs.schemes.length) { addPack(i); return; }
+        look.scheme = curs.schemes[0].id;
+      }
       look.kind = k; curErr[i] = ""; buildCard(i); applyCursors();
     };
     seg.append(b);
@@ -102,6 +109,24 @@ function buildCard(i) {
     row.append(any);
     mark();
     opts.append(row);
+  } else if (look.kind === "scheme") {
+    const s = el("select");
+    s.append(...curs.schemes.map((x) => new Option(x.name, x.id)));
+    if (!curs.schemes.some((x) => x.id === look.scheme)) s.prepend(new Option("Pacote nao encontrado", look.scheme));
+    s.value = look.scheme;
+    s.onchange = () => { look.scheme = s.value; curErr[i] = ""; buildCard(i); applyCursors(); };
+    const add = el("button", "mini", "Adicionar");
+    add.title = "Escolha o arquivo .inf do pacote ou qualquer cursor da pasta dele";
+    add.onclick = () => addPack(i);
+    opts.append(s, add);
+    if (curs.schemes.some((x) => x.id === look.scheme && x.mine)) {
+      const del = el("button", "mini", "Remover");
+      del.onclick = async () => {
+        try { curs = await invoke("cursor_pack_remove", { id: look.scheme }); curErr[i] = ""; } catch (e) { curErr[i] = String(e); }
+        buildCards();
+      };
+      opts.append(del);
+    }
   } else if (isImg) {
     const b = el("button", "go", "Trocar imagem");
     b.onclick = () => chooseImage(i);
@@ -117,7 +142,7 @@ function buildCard(i) {
   range.oninput = () => { look.size = Number(range.value); val.textContent = look.size + "%"; applyCursors(); };
   size.append(el("small", "", "Tamanho"), range, val);
 
-  const note = el("p", "note" + (curErr[i] ? " hk-warn" : ""), curErr[i] || c.note);
+  const note = el("p", "note" + (curErr[i] ? " hk-warn" : ""), curErr[i] || (look.kind === "scheme" ? c.packNote : look.kind === "image" && c.own ? "A imagem troca so a seta. " + c.note : c.note));
   box.append(h, stage, seg, opts, size, note);
   drawPic(i);
 }
@@ -131,9 +156,10 @@ function drawPic(i) {
   cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
   picBox[i] = null;
   if (!p) return;
-  const g = cv.getContext("2d"), tmp = el("canvas");
-  tmp.width = p.w; tmp.height = p.h;
-  tmp.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(p.rgba), p.w, p.h), 0, 0);
+  const g = cv.getContext("2d");
+  const sheet = curs.sheets[i];
+  if (CUR[i].own && sheet.length > 1) { drawSheet(g, cv, sheet); return; }
+  const tmp = toCanvas(p);
   const half = cv.width / 2, k = Math.min(1, (half - 8) / p.w, (cv.height - 8) / p.h);
   const w = p.w * k, h = p.h * k, y = Math.round((cv.height - h) / 2);
   const xs = [Math.round((half - w) / 2), Math.round(half + (half - w) / 2)];
@@ -151,6 +177,33 @@ function drawPic(i) {
     }
   }
   picBox[i] = { xs, y, w, h, dpr };
+}
+
+function toCanvas(p) {
+  const c = el("canvas");
+  c.width = p.w; c.height = p.h;
+  c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(p.rgba), p.w, p.h), 0, 0);
+  return c;
+}
+
+// pacote: todas as formas, metade em fundo escuro e metade em claro
+function drawSheet(g, cv, sheet) {
+  const half = cv.width / 2, cols = 3, rows = Math.ceil(sheet.length / cols), cw = half / cols, ch = cv.height / rows;
+  sheet.forEach(([, p], n) => {
+    const c = toCanvas(p), k = Math.min(1, (cw - 6) / p.w, (ch - 6) / p.h);
+    const x = (n % cols) * cw + (cw - p.w * k) / 2, y = Math.floor(n / cols) * ch + (ch - p.h * k) / 2;
+    for (const o of [0, half]) g.drawImage(c, Math.round(x + o), Math.round(y), p.w * k, p.h * k);
+  });
+}
+
+async function addPack(i) {
+  try {
+    const r = await invoke("cursor_pack_add", { own: CUR[i].own });
+    if (!r) return;
+    curs = r;
+    curErr[i] = "";
+  } catch (e) { curErr[i] = String(e); }
+  buildCards();
 }
 
 function pickHot(i, e) {
