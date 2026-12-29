@@ -184,17 +184,16 @@ label.toggle { cursor: pointer; }
 .note { color: var(--dim); font-size: 13px; min-height: 38px; }
 
 /* ---------- janela Selecionar IP */
-#ipdlg { width: 480px; max-height: 84vh; margin: auto; padding: 24px; background: var(--page); color: var(--text); border: 1px solid var(--line); border-radius: 8px; }
+#ipdlg { width: 400px; max-height: 84vh; margin: auto; padding: 24px; background: var(--page); color: var(--text); border: 1px solid var(--line); border-radius: 8px; }
 #ipdlg::backdrop { background: rgba(10,12,16,.65); }
 #ipdlg h2 { display: flex; justify-content: space-between; align-items: center; font-size: 20px; }
 #ipdlg h2 .mini { font-family: var(--sans); font-weight: 400; }
 #ipdlg .note { min-height: 0; }
 #ip-list { display: flex; flex-direction: column; gap: 6px; margin: 16px 0; }
-#ip-list button { padding: 10px 14px; border-radius: 6px; background: var(--field); border: 1px solid transparent; }
+#ip-list button { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 14px; border-radius: 6px; background: var(--field); border: 1px solid transparent; }
 #ip-list button:hover { border-color: var(--dim); }
 #ip-list button.on { border-color: var(--blue-hi); box-shadow: inset 4px 0 var(--blue-hi); }
-#ip-list b { display: block; font-weight: 600; }
-#ip-list small { display: block; }
+#ip-list b { font-weight: 600; }
 .ip-own { display: flex; gap: 8px; }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

@@ -40,7 +40,6 @@
 
   <section class="myip" id="c-myip">
     <button id="t-ip" title="Clique para copiar">IP deste PC <b id="t-ipv">-</b></button>
-    <small id="net-cur"></small>
     <button class="mini" id="net" title="Escolher qual IP deste PC usar para achar e conectar no outro PC">Selecionar IP</button>
   </section>
 
@@ -72,7 +71,7 @@
 </main>
 
 <main class="page wide" id="v-mouse" hidden>
-  <header><div><h1>Cursores</h1><p>Escolha como cada cursor aparece nesta tela.</p></div></header>
+  <header><div><h1>Cursores</h1></div></header>
   <div class="mouse">
     <section class="cur" id="cur-red"></section>
     <section class="cur" id="cur-own"></section>
@@ -94,17 +93,17 @@
   </section>
   <section>
     <h2>Opções</h2>
-    <label class="toggle"><span><b>Conectar sozinho</b><small id="recon-s"></small></span><input type="checkbox" id="recon"><i class="sw"></i></label>
-    <label class="toggle"><span><b id="auto-l">Iniciar com o Windows</b><small id="auto-s">Abre na bandeja, sem administrador.</small></span><input type="checkbox" id="auto"><i class="sw"></i></label>
-    <label class="toggle" id="o-full"><span><b>Travar em tela cheia</b><small>Em jogo ou vídeo, o cursor não troca de PC.</small></span><input type="checkbox" id="lockfull"><i class="sw"></i></label>
-    <label class="toggle" id="o-two"><span><b>Dois cursores</b><small>O mouse do outro PC aparece aqui junto com o seu.</small></span><input type="checkbox" id="two"><i class="sw"></i></label>
-    <label class="toggle" id="o-direct"><span><b>Clique simultâneo</b><small>Experimental, funciona em botões comuns.</small></span><input type="checkbox" id="direct"><i class="sw"></i></label>
-    <div class="toggle" id="t-adm" hidden><span><b>Permissão do mouse e teclado</b><small>O Linux pede a senha uma vez.</small></span><button class="mini" id="t-admin">-</button></div>
+    <label class="toggle"><span><b>Conectar sozinho</b></span><input type="checkbox" id="recon"><i class="sw"></i></label>
+    <label class="toggle"><span><b id="auto-l">Iniciar com o Windows</b></span><input type="checkbox" id="auto"><i class="sw"></i></label>
+    <label class="toggle" id="o-full"><span><b>Travar em tela cheia</b></span><input type="checkbox" id="lockfull"><i class="sw"></i></label>
+    <label class="toggle" id="o-two"><span><b>Dois cursores</b></span><input type="checkbox" id="two"><i class="sw"></i></label>
+    <label class="toggle" id="o-direct"><span><b>Clique simultâneo (experimental)</b></span><input type="checkbox" id="direct"><i class="sw"></i></label>
+    <div class="toggle" id="t-adm" hidden><span><b>Permissão do mouse e teclado</b></span><button class="mini" id="t-admin">-</button></div>
   </section>
   <section>
     <h2>Programa</h2>
     <div class="toggle"><span><b>Atualização</b><small id="t-sub"></small></span><button class="mini" id="upd"><span id="upd-text">Procurar</span></button></div>
-    <div class="toggle"><span><b>Encerrar o Horus</b><small>Fechar no X deixa o programa na bandeja.</small></span><button class="mini quit" id="quit">Sair</button></div>
+    <div class="toggle"><span><b>Encerrar o Horus</b></span><button class="mini quit" id="quit">Sair</button></div>
     <details>
       <summary>Registro</summary>
       <pre id="log"></pre>
@@ -115,7 +114,6 @@
 
 <dialog id="ipdlg" aria-labelledby="ipdlg-t">
   <h2 id="ipdlg-t">Selecionar IP <button class="mini" id="ip-close">Fechar</button></h2>
-  <p class="note">Escolha o IP deste PC na rede que liga os dois. No outro PC, escolha o IP da mesma faixa.</p>
   <div id="ip-list"></div>
   <div class="ip-own"><input id="net-own" placeholder="Outra faixa, ex.: 192.168.80.x" spellcheck="false"><button class="mini" id="net-use">Usar</button></div>
   <p class="note hk-warn" id="ip-err" hidden></p>

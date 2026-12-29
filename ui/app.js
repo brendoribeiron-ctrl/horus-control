@@ -213,7 +213,8 @@ async function render() {
     b.disabled = running || (linux && i !== 0);
     b.innerHTML = "<b></b><small></small>";
     b.firstChild.textContent = name;
-    b.lastChild.textContent = linux && i !== 0 ? "Só no Windows por enquanto." : about;
+    b.lastChild.textContent = i === m ? about : ""; // so o modo escolhido explica o que faz
+    b.title = linux && i !== 0 ? "Só no Windows por enquanto." : about;
     b.onclick = () => { cfg.mode = i; save(); render(); };
     li.appendChild(b);
     ul.appendChild(li);
@@ -229,7 +230,6 @@ async function render() {
   $("c-conn").hidden = running || !net;
   $("c-myip").hidden = !net || linked;
   $("manual").hidden = m === 1;
-  drawRanges();
 
   $("c-mon").classList.toggle("off", m !== 0);
   $("mon-add").disabled = fromNet;
@@ -242,7 +242,6 @@ async function render() {
   $("direct").checked = cfg.direct;
   $("auto").checked = cfg.auto;
   $("recon").checked = cfg.reconnect;
-  $("recon-s").textContent = lastName() ? "Ao abrir, volta ao " + lastName() + "." : "Ao abrir, volta ao último PC.";
   $("o-full").classList.toggle("off", m !== 0 || linux);
   $("lockfull").checked = cfg.lock_full;
 
@@ -422,9 +421,6 @@ async function update() {
 }
 
 // ---------- faixa de rede (varias redes no mesmo PC: usa so a escolhida pelo IP)
-function drawRanges() {
-  $("net-cur").textContent = cfg.net ? "Usando só a faixa " + cfg.net : "";
-}
 async function setRange(v) {
   cfg.net = v;
   // o IP do outro PC que ficou de outra rede so daria erro: a busca acha o novo
@@ -456,8 +452,8 @@ async function openIps() {
   $("ip-err").hidden = true;
   try { list = await invoke("interfaces"); } catch (e) { $("ip-err").textContent = String(e); $("ip-err").hidden = false; }
   $("ip-list").replaceChildren(
-    ...list.map((i) => ipRow(i.ip, `${i.name}, faixa ${i.range}${i.private ? "" : " (use senha)"}`, i.range)),
-    ipRow("Todas as redes", "Sem filtro: procura em todas as placas.", ""),
+    ...list.map((i) => ipRow(i.ip, i.name, i.range)),
+    ipRow("Todos", "", ""),
   );
   $("net-own").value = list.some((i) => i.range === cfg.net) ? "" : cfg.net;
   $("ipdlg").showModal();
@@ -482,7 +478,6 @@ async function refreshIp() {
     const r = await invoke("local_ip");
     myIp = r.main;
     $("t-ipv").textContent = myIp || (cfg.net ? "sem IP" : "sem rede");
-    drawRanges();
     $("t-ip").title = (r.all.length > 1 ? "Todos: " + r.all.join(", ") + "\n" : "") + "Clique para copiar";
   } catch (e) {}
 }
@@ -696,7 +691,6 @@ setInterval(async () => {
     cfg.mode = 0; // os outros modos ainda sao so do Windows
     $("t-adm").hidden = false;
     $("auto-l").textContent = "Iniciar com o Linux";
-    $("auto-s").textContent = "Abre na bandeja ao entrar.";
     $("admin-warn").textContent = "Sem permissao para o mouse e o teclado virtuais: abra Ajustes, clique em Liberar e digite a senha do Linux (uma vez so).";
     setPerm(init.elevated);
   }

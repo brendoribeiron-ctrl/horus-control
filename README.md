@@ -100,7 +100,7 @@ libera o mouse/teclado se o programa travar.
 ## PC com mais de uma rede
 
 Se o PC tem IP em varias faixas (192.168.0.x, 192.168.80.x, VPN, maquina virtual), clique em
-**Conectar > Selecionar IP**. A janela mostra todos os IPs deste PC, com o nome da placa e a faixa;
+**Conectar > Selecionar IP**. A janela mostra todos os IPs deste PC, com o nome da placa;
 escolha o da rede que liga os dois PCs. A busca, o IP mostrado na tela e a conexao passam a usar so
 essa faixa, e conexoes vindas de outras sao recusadas. Da para digitar uma faixa: `192.168.80.x`,
 `10.0.x.x` ou `192.168.80.0/22`. Escolha a mesma faixa nos dois PCs. Em VPN (Radmin, Tailscale) use
