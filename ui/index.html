@@ -7,100 +7,119 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<div class="board">
 
-  <header class="top">
-    <div class="brand"><img src="horus.png" alt="" width="26" height="26"><div><b>Horus-control</b><small>por Brendo/Pocoyo</small></div></div>
-    <div class="tick t-wide"><small>Modo</small><b id="t-mode">-</b></div>
-    <nav class="tabs" id="tabs"><button id="tab-main" class="on">Painel</button><button id="tab-mouse">Mouse</button></nav>
-    <span class="sep"></span>
-    <button class="tick ip" id="t-ip" title="Clique para copiar"><small>IP deste PC</small><b id="t-ipv">-</b></button>
-    <div class="tick" id="t-adm"><small id="t-admin-l">Admin</small><b id="t-admin">-</b></div>
-    <div class="tick t-wide"><small>Ativo ha</small><b id="t-up">--:--</b></div>
-    <div class="grow"></div>
-    <div class="who"><span class="dot" id="t-dot"></span><div><b id="t-state">PARADO</b><small id="t-sub">-</small></div></div>
-    <button class="go" id="go">Iniciar</button>
-    <button class="pill" id="upd" title="Procurar atualizacao no GitHub"><span id="upd-text">v-</span><span class="arr">&#8599;</span></button>
-    <button class="quit" id="quit" title="Encerra o programa e o motor">Sair</button>
-  </header>
+<aside class="side">
+  <div class="brand"><img src="horus.png" alt="" width="28" height="28"><b>Horus-control</b></div>
+  <nav id="tabs">
+    <button id="tab-main">Conectar</button>
+    <button id="tab-mon">Monitores</button>
+    <button id="tab-mouse">Cursores</button>
+    <button id="tab-keys">Atalhos</button>
+    <button id="tab-opts">Ajustes</button>
+  </nav>
+  <button class="state" id="state"><span class="dot" id="t-dot"></span><span id="t-state">Parado</span></button>
+</aside>
 
-  <main class="grid" id="v-main">
+<main class="page" id="v-main">
+  <section class="status" id="c-status">
+    <div class="duo" id="duo" aria-hidden="true">
+      <div class="pc own"><span id="duo-own">Este PC</span></div>
+      <div class="pc rem"><span id="duo-rem">Outro PC</span></div>
+      <svg class="ptr" viewBox="0 0 16 22"><path d="M1 1v17l4.2-4 2.8 6.5 3-1.3-2.8-6.3H14z"/></svg>
+    </div>
+    <div class="say">
+      <div><h1 id="s-title">Parado</h1><p id="s-detail"></p></div>
+      <button class="go" id="go">Iniciar</button>
+    </div>
+  </section>
 
-    <section class="card status" id="c-status">
-      <h2>Status</h2>
-      <div class="peers" id="peers"></div>
-      <div class="big" id="s-title">PARADO</div>
-      <p class="detail" id="s-detail">Escolha o modo e clique em Iniciar.</p>
-    </section>
+  <section id="c-peers">
+    <h2>PCs na rede</h2>
+    <div id="peers"></div>
+  </section>
 
-    <section class="card mon" id="c-mon">
-      <h2>
-        <span>Monitores</span>
-        <span class="legend"><i class="own"></i>Este PC<i class="rem"></i>Outro PC</span>
-        <span class="tools">
-          <button class="mini" id="mon-add" title="Adicionar um monitor ao outro PC">+ Monitor</button>
-          <button class="mini" id="mon-del" title="Tirar o ultimo monitor do outro PC">- Monitor</button>
-          <button class="mini" id="mon-auto" title="Encostar o outro PC do lado direito de novo">Reiniciar</button>
-        </span>
-      </h2>
-      <svg id="canvas" xmlns="http://www.w3.org/2000/svg"></svg>
-      <p class="note" id="mon-note">Arraste os monitores azuis para onde o outro PC fica na sua mesa. O cursor passa onde as bordas se encostam.</p>
-      <div class="mon-off" id="mon-off">Os monitores so valem no modo Vai e volta</div>
-    </section>
+  <section class="myip" id="c-myip">
+    <button id="t-ip" title="Clique para copiar">IP deste PC <b id="t-ipv">-</b></button>
+    <small id="net-cur"></small>
+    <button class="mini" id="net" title="Escolher qual IP deste PC usar para achar e conectar no outro PC">Selecionar IP</button>
+  </section>
 
-    <section class="card modes">
-      <h2>Modo <span class="count" id="m-count">01 / 05</span></h2>
-      <ul id="modes"></ul>
-    </section>
-
-    <section class="card conn">
-      <h2>Conexao</h2>
-      <label class="field"><small id="ip-label">IP do outro PC</small><input id="ip" placeholder="ex.: 192.168.0.12" spellcheck="false"></label>
+  <section id="c-conn">
+    <label class="field"><span>Senha</span>
+      <span class="pw"><input id="pass" type="password" placeholder="A mesma nos dois PCs" spellcheck="false"><button id="showpass" class="mini">Ver</button></span></label>
+    <details id="manual">
+      <summary>Conectar digitando o IP</summary>
       <div class="row">
-        <label class="field port"><small>Porta</small><input id="port" inputmode="numeric" maxlength="5"></label>
-        <label class="field grow"><small>Senha</small>
-          <span class="pw"><input id="pass" type="password" spellcheck="false"><button id="showpass" class="mini">Ver</button></span>
-        </label>
+        <label class="field grow"><span id="ip-label">IP do outro PC</span><input id="ip" placeholder="192.168.0.12" spellcheck="false"></label>
+        <label class="field port"><span>Porta</span><input id="port" inputmode="numeric" maxlength="5"></label>
       </div>
-      <label class="net"><small>Faixa</small><select id="net" title="Rede usada para achar e conectar no outro PC. As outras sao ignoradas."></select><input id="net-own" placeholder="ex.: 192.168.80.x" spellcheck="false" hidden></label>
-    </section>
+    </details>
+  </section>
+  <p class="admin-warn" id="admin-warn" hidden>Sem administrador, o Horus não controla janelas como o Gerenciador de Tarefas. Abra pelo atalho normal e aceite o aviso do Windows.</p>
+</main>
 
-    <section class="card keys">
-      <h2>Atalhos <button class="mini" id="hk-reset">Padrao</button></h2>
-      <div id="hks"></div>
-      <p class="note" id="hk-hint">Ctrl+Alt+End sempre devolve o controle ao PC de origem.</p>
-    </section>
+<main class="page wide" id="v-mon" hidden>
+  <header><div><h1>Monitores</h1><p id="mon-note"></p></div></header>
+  <section class="mon" id="c-mon">
+    <svg id="canvas" xmlns="http://www.w3.org/2000/svg"></svg>
+    <div class="mon-off">Os monitores só valem no modo Vai e volta. Troque em Ajustes.</div>
+  </section>
+  <div class="tools">
+    <button class="mini" id="mon-add" title="Adicionar um monitor ao outro PC">Adicionar monitor</button>
+    <button class="mini" id="mon-del" title="Tirar o último monitor do outro PC">Remover monitor</button>
+    <button class="mini" id="mon-auto" title="Encostar o outro PC do lado direito de novo">Voltar ao inicial</button>
+  </div>
+</main>
 
-    <section class="card opts">
-      <h2>Opcoes</h2>
-      <div class="toggles">
-      <label class="toggle" id="o-two"><input type="checkbox" id="two"><span class="sw"></span>
-        <span><b>Dois cursores</b><small>O outro mouse aparece aqui junto.</small></span></label>
-      <label class="toggle" id="o-direct"><input type="checkbox" id="direct"><span class="sw"></span>
-        <span><b>Clique simultaneo</b><small>Experimental, em botoes comuns.</small></span></label>
-      <label class="toggle"><input type="checkbox" id="recon"><span class="sw"></span>
-        <span><b>Conectar sozinho</b><small id="recon-s">Ao abrir, volta ao ultimo PC.</small></span></label>
-      <label class="toggle" id="o-full"><input type="checkbox" id="lockfull"><span class="sw"></span>
-        <span><b>Travar em tela cheia</b><small>Jogo ou video nao solta o cursor.</small></span></label>
-      <label class="toggle"><input type="checkbox" id="auto"><span class="sw"></span>
-        <span><b id="auto-l">Iniciar com o Windows</b><small id="auto-s">Na bandeja, sem admin.</small></span></label>
-      </div>
-    </section>
+<main class="page wide" id="v-mouse" hidden>
+  <header><div><h1>Cursores</h1><p>Escolha como cada cursor aparece nesta tela.</p></div></header>
+  <div class="mouse">
+    <section class="cur" id="cur-red"></section>
+    <section class="cur" id="cur-own"></section>
+  </div>
+  <input type="file" id="cur-file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,.cur,.ico,.ani" hidden>
+</main>
 
-    <section class="card log">
-      <h2>Registro <button class="mini" id="log-clear">Limpar</button></h2>
+<main class="page" id="v-keys" hidden>
+  <header><div><h1>Atalhos</h1><p id="hk-hint">Ctrl+Alt+End sempre devolve o controle ao PC de origem.</p></div><button class="mini" id="hk-reset">Restaurar padrão</button></header>
+  <div id="hks"></div>
+</main>
+
+<main class="page" id="v-opts" hidden>
+  <header><h1>Ajustes</h1></header>
+  <section>
+    <h2>Modo de uso</h2>
+    <p class="hint" id="mode-stop">Pare a conexão para trocar o modo.</p>
+    <ul id="modes"></ul>
+  </section>
+  <section>
+    <h2>Opções</h2>
+    <label class="toggle"><span><b>Conectar sozinho</b><small id="recon-s"></small></span><input type="checkbox" id="recon"><i class="sw"></i></label>
+    <label class="toggle"><span><b id="auto-l">Iniciar com o Windows</b><small id="auto-s">Abre na bandeja, sem administrador.</small></span><input type="checkbox" id="auto"><i class="sw"></i></label>
+    <label class="toggle" id="o-full"><span><b>Travar em tela cheia</b><small>Em jogo ou vídeo, o cursor não troca de PC.</small></span><input type="checkbox" id="lockfull"><i class="sw"></i></label>
+    <label class="toggle" id="o-two"><span><b>Dois cursores</b><small>O mouse do outro PC aparece aqui junto com o seu.</small></span><input type="checkbox" id="two"><i class="sw"></i></label>
+    <label class="toggle" id="o-direct"><span><b>Clique simultâneo</b><small>Experimental, funciona em botões comuns.</small></span><input type="checkbox" id="direct"><i class="sw"></i></label>
+    <div class="toggle" id="t-adm" hidden><span><b>Permissão do mouse e teclado</b><small>O Linux pede a senha uma vez.</small></span><button class="mini" id="t-admin">-</button></div>
+  </section>
+  <section>
+    <h2>Programa</h2>
+    <div class="toggle"><span><b>Atualização</b><small id="t-sub"></small></span><button class="mini" id="upd"><span id="upd-text">Procurar</span></button></div>
+    <div class="toggle"><span><b>Encerrar o Horus</b><small>Fechar no X deixa o programa na bandeja.</small></span><button class="mini quit" id="quit">Sair</button></div>
+    <details>
+      <summary>Registro</summary>
       <pre id="log"></pre>
-    </section>
+      <button class="mini" id="log-clear">Limpar registro</button>
+    </details>
+  </section>
+</main>
 
-  </main>
-
-  <main class="mouse" id="v-mouse" hidden>
-    <section class="card cur" id="cur-red"></section>
-    <section class="card cur" id="cur-own"></section>
-    <input type="file" id="cur-file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,.cur,.ico,.ani" hidden>
-  </main>
-  <p class="admin-warn" id="admin-warn" hidden>Sem administrador: janelas de administrador (como o Gerenciador de Tarefas) nao serao controladas. Abra pelo atalho normal e aceite o aviso do Windows.</p>
-</div>
+<dialog id="ipdlg" aria-labelledby="ipdlg-t">
+  <h2 id="ipdlg-t">Selecionar IP <button class="mini" id="ip-close">Fechar</button></h2>
+  <p class="note">Escolha o IP deste PC na rede que liga os dois. No outro PC, escolha o IP da mesma faixa.</p>
+  <div id="ip-list"></div>
+  <div class="ip-own"><input id="net-own" placeholder="Outra faixa, ex.: 192.168.80.x" spellcheck="false"><button class="mini" id="net-use">Usar</button></div>
+  <p class="note hk-warn" id="ip-err" hidden></p>
+</dialog>
 <script src="app.js"></script>
 <script src="mouse.js"></script>
 </body>

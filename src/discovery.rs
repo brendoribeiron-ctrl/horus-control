@@ -180,6 +180,84 @@ pub fn local_ipv4s() -> Vec<Ipv4Addr> {
         .unwrap_or_default()
 }
 
+/// Um IP deste PC, com o nome da placa e o tamanho da rede (mostrado na janela "Selecionar IP").
+pub struct Iface {
+    pub ip: Ipv4Addr,
+    pub name: String,
+    pub prefix: u8,
+}
+
+/// Todas as placas ligadas que tem IPv4 (sem loopback e sem 169.254).
+#[cfg(windows)]
+pub fn interfaces() -> Vec<Iface> {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    let mut out = Vec::new();
+    unsafe {
+        let mut len = 32 * 1024u32;
+        let mut buf: Vec<u64> = Vec::new();
+        let mut r = 111; // ERROR_BUFFER_OVERFLOW
+        for _ in 0..3 {
+            buf = vec![0; len as usize / 8 + 1];
+            r = GetAdaptersAddresses(AF_INET.0 as u32, GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_ANYCAST, None, Some(buf.as_mut_ptr() as *mut _), &mut len);
+            if r != 111 {
+                break;
+            }
+        }
+        if r != 0 {
+            return out;
+        }
+        let mut p = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !p.is_null() {
+            let a = &*p;
+            p = a.Next;
+            if a.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            let name = a.FriendlyName.to_string().unwrap_or_default();
+            let mut u = a.FirstUnicastAddress;
+            while !u.is_null() {
+                let sa = (*u).Address.lpSockaddr as *const SOCKADDR_IN;
+                if !sa.is_null() && (*sa).sin_family == AF_INET {
+                    let ip = Ipv4Addr::from(u32::from_be((*sa).sin_addr.S_un.S_addr));
+                    if !ip.is_loopback() && !ip.is_link_local() {
+                        out.push(Iface { ip, name: clean(&name, 60), prefix: (*u).OnLinkPrefixLength });
+                    }
+                }
+                u = (*u).Next;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+pub fn interfaces() -> Vec<Iface> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) != 0 {
+            return out;
+        }
+        let mut p = list;
+        while !p.is_null() {
+            let (a, m) = ((*p).ifa_addr, (*p).ifa_netmask);
+            if !a.is_null() && (*a).sa_family as i32 == libc::AF_INET && (*p).ifa_flags & libc::IFF_UP as u32 != 0 {
+                let ip = Ipv4Addr::from(u32::from_be((*(a as *const libc::sockaddr_in)).sin_addr.s_addr));
+                if !ip.is_loopback() && !ip.is_link_local() {
+                    let prefix = if m.is_null() { 24 } else { (*(m as *const libc::sockaddr_in)).sin_addr.s_addr.count_ones() as u8 };
+                    let name = std::ffi::CStr::from_ptr((*p).ifa_name).to_string_lossy().into_owned();
+                    out.push(Iface { ip, name: clean(&name, 60), prefix });
+                }
+            }
+            p = (*p).ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    out
+}
+
 fn listen() {
     let sock = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT)) {
         Ok(s) => {

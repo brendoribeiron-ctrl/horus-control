@@ -666,7 +666,6 @@ fn init() -> Init {
 struct LocalIp {
     main: Option<String>,
     all: Vec<String>,
-    ranges: Vec<String>, // faixas em que este PC tem IP
 }
 
 /// Confere a faixa digitada e devolve no formato padrao (192.168.80.x).
@@ -686,10 +685,36 @@ fn local_ip() -> LocalIp {
     let mut all: Vec<String> = crate::discovery::local_ipv4s().iter().map(|ip| ip.to_string()).collect();
     all.sort();
     all.dedup();
-    let mut ranges: Vec<String> = all.iter().filter_map(|ip| crate::range::Range::parse(ip).ok().flatten()).map(|r| r.to_string()).collect();
-    ranges.dedup();
     let ok = |ip: &String| ip.parse().is_ok_and(crate::range::allows);
-    LocalIp { main: main.filter(ok).or_else(|| all.iter().find(|ip| ok(ip)).cloned()), all, ranges }
+    LocalIp { main: main.filter(ok).or_else(|| all.iter().find(|ip| ok(ip)).cloned()), all }
+}
+
+/// Um IP deste PC na janela "Selecionar IP".
+#[derive(Serialize)]
+struct IfaceDto {
+    ip: String,
+    name: String,
+    range: String,
+    private: bool, // false = sem senha o outro PC e recusado (VPN)
+}
+
+#[tauri::command]
+fn interfaces() -> Vec<IfaceDto> {
+    let mut v: Vec<IfaceDto> = crate::discovery::interfaces()
+        .into_iter()
+        .map(|i| IfaceDto { ip: i.ip.to_string(), range: crate::range::of(i.ip, i.prefix), private: i.ip.is_private(), name: i.name })
+        .collect();
+    v.sort_by_key(|i| !i.private); // rede local primeiro, VPN depois
+    v
+}
+
+/// O IP do outro PC esta dentro da faixa? (nome de PC ou texto incompleto contam como dentro)
+#[tauri::command]
+fn ip_in_range(ip: String, range: String) -> bool {
+    match (ip.trim().parse::<std::net::Ipv4Addr>(), crate::range::Range::parse(&range)) {
+        (Ok(ip), Ok(Some(r))) => r.contains(ip),
+        _ => true,
+    }
 }
 
 /// O que este PC anuncia na rede: a porta e se esta esperando conexao.
@@ -1019,7 +1044,7 @@ pub fn run() {
     crate::engine::show_cursor();
     let hidden = std::env::args().any(|a| a == "--autostart") && config_path().exists();
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![init, local_ip, net_range, peers, wake, monitors, grant_input, cursor_get, cursor_set, cursor_image, cursor_pack_add, cursor_pack_remove, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
+        .invoke_handler(tauri::generate_handler![init, local_ip, interfaces, ip_in_range, net_range, peers, wake, monitors, grant_input, cursor_get, cursor_set, cursor_image, cursor_pack_add, cursor_pack_remove, save_cfg, key_name, key_code, start, stop, autostart, check_update, install_update, quit])
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
             if let Some(c) = Cfg::load() {

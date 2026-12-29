@@ -51,7 +51,13 @@ jobs:
           $exe = if (Test-Path signed/horus-control.exe) { "signed/horus-control.exe" } else { "target/release/horus-control.exe" }
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           gh release view $env:GITHUB_REF_NAME 2>$null
-          if ($LASTEXITCODE -ne 0) { gh release create $env:GITHUB_REF_NAME --title $env:GITHUB_REF_NAME --notes "SHA256: $hash" }
+          if ($LASTEXITCODE -ne 0) {
+            # notas/<tag>.md, se existir, vira o texto do release
+            $file = "notas/$env:GITHUB_REF_NAME.md"
+            $text = if (Test-Path $file) { (Get-Content $file -Raw -Encoding utf8) + "`n" } else { "" }
+            "${text}SHA256: $hash" | Out-File -Encoding utf8 first.md
+            gh release create $env:GITHUB_REF_NAME --title $env:GITHUB_REF_NAME --notes-file first.md
+          }
           gh release upload $env:GITHUB_REF_NAME $exe --clobber
           # o exe do release passa a ser este: atualiza o SHA256 das notas para bater com ele
           $body = gh release view $env:GITHUB_REF_NAME --json body -q .body

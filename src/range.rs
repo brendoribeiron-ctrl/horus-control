@@ -27,6 +27,18 @@ pub fn allows(ip: Ipv4Addr) -> bool {
     current().is_none_or(|r| r.contains(ip))
 }
 
+/// A faixa da rede de um IP deste PC, a partir do tamanho que a placa informa.
+pub fn of(ip: Ipv4Addr, prefix: u8) -> String {
+    let o = ip.octets();
+    let bits = match prefix {
+        8..=30 => prefix,
+        // Tailscale informa /32, mas os PCs dele ficam todos em 100.64.0.0/10
+        _ if o[0] == 100 && (64..128).contains(&o[1]) => 10,
+        _ => 24,
+    };
+    Range::parse(&format!("{ip}/{bits}")).ok().flatten().map(|r| r.to_string()).unwrap_or_default()
+}
+
 impl Range {
     /// Aceita 192.168.80.x, 192.168.80, 192.168.80.*, 192.168.80.0/24, 10.0.x.x ou um IP inteiro
     /// (vale a faixa dele). Vazio = todas.
@@ -98,6 +110,14 @@ mod tests {
         for t in ["abc", "192.168.300.x", "x", "192.x.80.x", "1.2.3.4.5", "192.168.80/24", "192.168.80.0/99", "192.168.80.0/0", "/24"] {
             assert!(p(t).is_err(), "{t}");
         }
+    }
+
+    #[test]
+    fn faixa_de_cada_placa() {
+        assert_eq!(of(Ipv4Addr::new(10, 0, 0, 109), 24), "10.0.0.x");
+        assert_eq!(of(Ipv4Addr::new(26, 250, 78, 221), 8), "26.x.x.x");
+        assert_eq!(of(Ipv4Addr::new(100, 80, 24, 68), 32), "100.64.0.0/10");
+        assert_eq!(of(Ipv4Addr::new(192, 168, 1, 5), 32), "192.168.1.x");
     }
 
     #[test]

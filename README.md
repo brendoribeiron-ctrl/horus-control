@@ -32,9 +32,9 @@ Escolha o modo, a porta e uma senha (a mesma nos dois PCs). Um PC deixa o campo 
 
 ### Achar o outro PC
 
-Com o Horus aberto nos dois PCs, cada um aparece no cartao **Status** do outro, com o nome do PC,
+Com o Horus aberto nos dois PCs, cada um aparece em **Conectar > PCs na rede** do outro, com o nome do PC,
 o IP e se esta esperando conexao. O botao **Conectar** preenche o IP e a porta e ja inicia; nao
-precisa digitar IP nem rodar ipconfig. O IP deste PC tambem fica no topo da tela (clique copia).
+precisa digitar IP nem rodar ipconfig. O IP deste PC tambem fica na tela Conectar (clique copia).
 
 Por baixo, cada Horus manda a cada 2 s um aviso UDP pequeno na rede local (porta 47777) com o nome
 do PC, a porta e o estado; nao vai senha nem nada secreto, e a conexao continua pedindo a senha e
@@ -44,7 +44,7 @@ na rede privada.
 
 ### Monitores
 
-No quadro **Monitores**, os monitores deste PC aparecem em bege e os do outro PC em azul. Ao
+Na seção **Monitores**, os monitores deste PC aparecem em bege e os do outro PC em azul. Ao
 conectar, o outro PC manda a lista real de monitores dele; antes disso dá para adicionar ou tirar
 monitores à mão. Arraste o bloco azul para onde o outro PC fica na sua mesa: ele encaixa encostado
 nos seus monitores, e a linha clara mostra por onde o cursor passa. A arrumação vale na hora (mesmo
@@ -70,7 +70,7 @@ horus-control link 7777 minhasenha left IP-DO-A
 
 Use `-` no lugar da senha para lê-la da variável de ambiente `HORUS_PASSWORD`.
 
-**Atalhos** (todos personalizáveis na aba *Atalhos* da janela): padrão `Ctrl+Alt+Pause` devolve o
+**Atalhos** (todos personalizáveis na seção *Atalhos* da janela): padrão `Ctrl+Alt+Pause` devolve o
 cursor ao PC de origem (nos dois PCs), `Ctrl+Alt+Insert` alterna de PC sem usar a borda, `Ctrl+Alt+Q`
 fecha o programa. `Ctrl+Alt+End` é a saída de emergência fixa.
 
@@ -99,12 +99,14 @@ libera o mouse/teclado se o programa travar.
 
 ## PC com mais de uma rede
 
-Se o PC tem IP em varias faixas (192.168.0.x, 192.168.80.x, VPN, maquina virtual), escolha em
-**Conexao > Faixa** a rede que o Horus deve usar. A busca, o IP mostrado no topo e a conexao passam a
-usar so ela, e conexoes vindas de outras faixas sao recusadas. **Outra...** aceita uma faixa digitada:
-`192.168.80.x`, `10.0.x.x` ou `192.168.80.0/22`. Escolha a mesma faixa nos dois PCs.
+Se o PC tem IP em varias faixas (192.168.0.x, 192.168.80.x, VPN, maquina virtual), clique em
+**Conectar > Selecionar IP**. A janela mostra todos os IPs deste PC, com o nome da placa e a faixa;
+escolha o da rede que liga os dois PCs. A busca, o IP mostrado na tela e a conexao passam a usar so
+essa faixa, e conexoes vindas de outras sao recusadas. Da para digitar uma faixa: `192.168.80.x`,
+`10.0.x.x` ou `192.168.80.0/22`. Escolha a mesma faixa nos dois PCs. Em VPN (Radmin, Tailscale) use
+senha; no Tailscale a busca automatica nao funciona, entao digite o IP do outro PC.
 
-## Aba Mouse (Windows)
+## Seção Cursores (Windows)
 
 Muda a aparencia do cursor do outro PC (quando ele aparece aqui) e do cursor deste PC:
 
@@ -126,12 +128,12 @@ transferencia (texto e imagens) passa nos dois sentidos. Funciona no X11 e no Wa
 
 1. Baixe o `horus-control-linux` do release mais recente e de permissao de execucao:
    `chmod +x horus-control-linux`, depois abra com `./horus-control-linux`.
-2. Na primeira vez, o topo da janela mostra **Permissao: FALTA**. Clique nele e digite a senha do
+2. Na primeira vez, abra **Ajustes** e, em Permissao, clique em **Liberar** e digite a senha do
    Linux: isso instala uma regra do udev (`/etc/udev/rules.d/60-horus-control.rules`) que libera o
    `/dev/uinput` para quem esta usando o PC, o mesmo que a Steam faz para controles. Se continuar
    faltando, saia da sessao e entre de novo.
 3. No Windows, use o modo Vai e volta e clique em **Conectar** no PC Linux que aparece no Status (ou
-   digite o IP que aparece no topo da janela do Linux).
+   digite o IP que aparece em Conectar, na janela do Linux).
 
 Como funciona: o mouse e o teclado entram pelo kernel (`/dev/uinput`), por isso funcionam no
 Wayland, onde programas comuns nao podem mover o cursor. O mouse do Horus e de posicao absoluta: o
@@ -187,7 +189,7 @@ janelas classicas do Windows, o clique esquerdo do vermelho vai direto para a ja
 cursor: os dois clicam ao mesmo tempo e o cursor do PC nem se mexe. O Windows nao avisa se um
 clique mandado assim funcionou, entao so vai direto o tipo de janela em que se sabe que funciona;
 navegador, jogos e apps modernos, arrastar e o botao direito usam o clique normal. O registro
-mostra quais tipos de janela usaram cada jeito. Desliga em Opcoes.
+mostra quais tipos de janela usaram cada jeito. Desliga em Ajustes.
 
 Os dois desenhos copiam a seta do Windows de quem usa (esquema e tamanho escolhidos em Mouse >
 Ponteiros): o do cursor do PC fica igual a ela, e o vermelho tem o mesmo formato, com o miolo vermelho.
@@ -205,7 +207,7 @@ Na janela, `Procurar atualizacao` consulta o release mais recente no GitHub; `At
 baixa o exe, confere o SHA256 publicado nas notas do release e reabre o programa ja na versao nova.
 Pela linha de comando: `horus-control update`.
 
-Fechar a janela (X) deixa o programa rodando na bandeja. Para encerrar de vez: botao `Sair` no topo da
+Fechar a janela (X) deixa o programa rodando na bandeja. Para encerrar de vez: botao `Sair` em Ajustes, na
 janela, ou clique direito no icone da bandeja > `Sair (encerrar)`.
 
 ## Antivirus

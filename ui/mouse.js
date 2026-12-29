@@ -4,8 +4,8 @@ const CUR = [
     note: "O cursor do outro PC quando ele aparece nesta tela.",
     packNote: "O cursor do outro PC usa a seta normal do pacote." },
   { key: "own", own: true, title: "Mouse deste PC", kinds: [["win", "Do Windows"], ["color", "Cor"], ["scheme", "Pacote"], ["image", "Imagem"]],
-    note: "So enquanto o Horus esta aberto. Ao sair, volta o cursor do Windows.",
-    packNote: "Troca todas as formas, com animacao. Ao sair do Horus, volta o cursor do Windows." },
+    note: "Só enquanto o Horus está aberto. Ao sair, volta o cursor do Windows.",
+    packNote: "Troca todas as formas, com animação. Ao sair do Horus, volta o cursor do Windows." },
 ];
 const SWATCHES = ["#eb323c", "#ff8a1f", "#ffd21f", "#35c759", "#1fc8d2", "#4f8cff", "#a259ff", "#ff5fb0"];
 const IMG_MAX = 128;
@@ -17,12 +17,16 @@ let curTimer = null, curBusy = false, curAgain = false;
 const toHex = (c) => "#" + c.map((v) => v.toString(16).padStart(2, "0")).join("");
 const fromHex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
 
-function showTab(mouse) {
-  $("v-main").hidden = mouse;
-  $("v-mouse").hidden = !mouse;
-  $("tab-main").className = mouse ? "" : "on";
-  $("tab-mouse").className = mouse ? "on" : "";
-  if (mouse) loadCursors(); else { view = null; drawMonitors(); }
+// secoes do menu: so uma aparece por vez
+const SECTIONS = ["main", "mon", "mouse", "keys", "opts"];
+function showTab(name) {
+  for (const k of SECTIONS) {
+    $("v-" + k).hidden = k !== name;
+    $("tab-" + k).className = k === name ? "on" : "";
+    $("tab-" + k).ariaCurrent = k === name ? "page" : null;
+  }
+  if (name === "mouse") loadCursors();
+  if (name === "mon") { view = null; drawMonitors(); }
 }
 
 async function loadCursors() {
@@ -61,7 +65,7 @@ function buildCard(i) {
   const c = CUR[i], look = curs.looks[c.key], box = $("cur-" + c.key);
   box.innerHTML = "";
   const h = el("h2");
-  const reset = el("button", "mini", "Padrao");
+  const reset = el("button", "mini", "Padrão");
   reset.onclick = () => { curs.looks[c.key] = structuredClone(curs.defaults[c.key]); curErr[i] = ""; buildCard(i); applyCursors(); };
   h.append(el("span", "", c.title), reset);
 
@@ -142,7 +146,7 @@ function buildCard(i) {
   range.oninput = () => { look.size = Number(range.value); val.textContent = look.size + "%"; applyCursors(); };
   size.append(el("small", "", "Tamanho"), range, val);
 
-  const note = el("p", "note" + (curErr[i] ? " hk-warn" : ""), curErr[i] || (look.kind === "scheme" ? c.packNote : look.kind === "image" && c.own ? "A imagem troca so a seta. " + c.note : c.note));
+  const note = el("p", "note" + (curErr[i] ? " hk-warn" : ""), curErr[i] || (look.kind === "scheme" ? c.packNote : look.kind === "image" && c.own ? "A imagem troca só a seta. " + c.note : c.note));
   box.append(h, stage, seg, opts, size, note);
   drawPic(i);
 }
@@ -347,6 +351,7 @@ $("cur-file").onchange = async (e) => {
   catch (err) { curErr[i] = String(err); }
   buildCards();
 };
-$("tab-main").onclick = () => showTab(false);
-$("tab-mouse").onclick = () => showTab(true);
+for (const k of SECTIONS) $("tab-" + k).onclick = () => showTab(k);
+$("state").onclick = () => showTab("main");
+showTab("main");
 window.addEventListener("resize", () => { if (curs && !$("v-mouse").hidden) CUR.forEach((_, i) => drawPic(i)); });
