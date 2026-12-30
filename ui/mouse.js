@@ -1,4 +1,4 @@
-// Aba Mouse do Horus-control - feito por Brendo/Pocoyo. Aparencia dos cursores (src/cursor.rs).
+// Aba Cursores do Horus-control - feito por Brendo/Pocoyo. Aparencia dos cursores (src/cursor.rs).
 const CUR = [
   { key: "red", own: false, title: "Mouse do outro PC", kinds: [["color", "Cor"], ["scheme", "Pacote"], ["image", "Imagem"]],
     note: "O cursor do outro PC quando ele aparece nesta tela.",
@@ -22,8 +22,10 @@ const SECTIONS = ["main", "mon", "mouse", "keys", "opts"];
 function showTab(name) {
   for (const k of SECTIONS) {
     $("v-" + k).hidden = k !== name;
-    $("tab-" + k).className = k === name ? "on" : "";
-    $("tab-" + k).ariaCurrent = k === name ? "page" : null;
+    const tab = $("tab-" + k);
+    tab.classList.toggle("on", k === name);
+    if (k === name) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
   }
   if (name === "mouse") loadCursors();
   if (name === "mon") { view = null; drawMonitors(); }
@@ -64,13 +66,18 @@ function buildCards() { CUR.forEach((_, i) => buildCard(i)); }
 function buildCard(i) {
   const c = CUR[i], look = curs.looks[c.key], box = $("cur-" + c.key);
   box.innerHTML = "";
-  const h = el("h2");
-  const reset = el("button", "mini", "Padrão");
+
+  const head = el("header", "cur-head");
+  const title = el("div", "cur-title");
+  title.append(el("span", "cur-dot " + c.key), el("h2", "", c.title));
+  const reset = el("button", "btn btn-sm", "Padrão");
+  reset.type = "button";
+  reset.title = "Voltar ao cursor padrão";
   reset.onclick = () => { curs.looks[c.key] = structuredClone(curs.defaults[c.key]); curErr[i] = ""; buildCard(i); applyCursors(); };
-  h.append(el("span", "", c.title), reset);
+  head.append(title, reset);
 
   const stage = el("div", "stage");
-  stage.append(el("canvas"));
+  stage.append(el("span", "stage-tag dark", "Escuro"), el("span", "stage-tag light", "Claro"), el("canvas"));
   const isImg = look.kind === "image";
   if (isImg) {
     stage.classList.add("pick");
@@ -81,6 +88,7 @@ function buildCard(i) {
   const seg = el("div", "seg");
   for (const [k, name] of c.kinds) {
     const b = el("button", look.kind === k ? "on" : "", name);
+    b.type = "button";
     b.onclick = () => {
       if (k === "image" && !curs.images[i]) { chooseImage(i); return; }
       if (k === "scheme" && !curs.schemes.some((s) => s.id === look.scheme)) {
@@ -99,6 +107,7 @@ function buildCard(i) {
     const mark = () => row.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.c === toHex(look.color)));
     for (const s of SWATCHES) {
       const b = el("button");
+      b.type = "button";
       b.style.background = s;
       b.dataset.c = s;
       b.title = s;
@@ -119,12 +128,14 @@ function buildCard(i) {
     if (!curs.schemes.some((x) => x.id === look.scheme)) s.prepend(new Option("Pacote nao encontrado", look.scheme));
     s.value = look.scheme;
     s.onchange = () => { look.scheme = s.value; curErr[i] = ""; buildCard(i); applyCursors(); };
-    const add = el("button", "mini", "Adicionar");
+    const add = el("button", "btn btn-sm", "Adicionar");
+    add.type = "button";
     add.title = "Escolha o arquivo .inf do pacote ou qualquer cursor da pasta dele";
     add.onclick = () => addPack(i);
     opts.append(s, add);
     if (curs.schemes.some((x) => x.id === look.scheme && x.mine)) {
-      const del = el("button", "mini", "Remover");
+      const del = el("button", "btn btn-sm btn-danger", "Remover");
+      del.type = "button";
       del.onclick = async () => {
         try { curs = await invoke("cursor_pack_remove", { id: look.scheme }); curErr[i] = ""; } catch (e) { curErr[i] = String(e); }
         buildCards();
@@ -132,22 +143,25 @@ function buildCard(i) {
       opts.append(del);
     }
   } else if (isImg) {
-    const b = el("button", "go", "Trocar imagem");
+    const b = el("button", "btn btn-gold btn-sm", "Trocar imagem");
+    b.type = "button";
     b.onclick = () => chooseImage(i);
-    opts.append(b, el("small", "", "A cruz marca a ponta do clique. Clique no desenho para mudar."));
+    opts.append(b, el("small", "opt-note", "A cruz marca a ponta do clique. Clique no desenho para mudar."));
   } else {
-    opts.append(el("small", "", "O cursor do esquema escolhido no Windows."));
+    opts.append(el("small", "opt-note", "O cursor do esquema escolhido no Windows."));
   }
 
   const size = el("label", "size");
   const val = el("b", "", look.size + "%");
   const range = el("input");
   range.type = "range"; range.min = 50; range.max = 400; range.step = 10; range.value = look.size;
-  range.oninput = () => { look.size = Number(range.value); val.textContent = look.size + "%"; applyCursors(); };
+  const fill = () => range.style.setProperty("--fill", ((range.value - range.min) / (range.max - range.min) * 100) + "%");
+  fill();
+  range.oninput = () => { look.size = Number(range.value); val.textContent = look.size + "%"; fill(); applyCursors(); };
   size.append(el("small", "", "Tamanho"), range, val);
 
   const note = el("p", "note" + (curErr[i] ? " hk-warn" : ""), curErr[i] || (look.kind === "scheme" ? c.packNote : look.kind === "image" && c.own ? "A imagem troca só a seta. " + c.note : c.note));
-  box.append(h, stage, seg, opts, size, note);
+  box.append(head, stage, seg, opts, size, note);
   drawPic(i);
 }
 

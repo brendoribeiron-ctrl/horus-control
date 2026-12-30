@@ -2,7 +2,7 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
-const SVG = "http://www.w3.org/2000/svg";
+const SVGNS = "http://www.w3.org/2000/svg";
 
 const MODES = [
   ["Vai e volta", "Um mouse e um teclado controlam os dois PCs, passando pelas bordas dos monitores."],
@@ -10,6 +10,13 @@ const MODES = [
   ["Enviar mouse 2", "Este PC tem o mouse; ele controla o segundo cursor do PC que recebe."],
   ["2 mouses neste PC", "Dois mouses ligados a este PC, cada um com seu cursor. Não usa rede."],
   ["2 cursores nos 2 PCs", "Cada PC mostra o cursor do outro. Segure uma tecla para o seu mouse mexer o cursor do outro."],
+];
+const MODE_ICONS = [
+  '<svg viewBox="0 0 24 24"><rect x="2.5" y="3.5" width="7.5" height="10.5" rx="1.6"/><rect x="14" y="3.5" width="7.5" height="10.5" rx="1.6"/><path d="M9 19h6M10.8 17.2 9 19l1.8 1.8M13.2 17.2 15 19l-1.8 1.8"/></svg>',
+  '<svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="15" height="11" rx="1.8"/><path d="M7 19h6M10 15v4"/><path d="M17 10.5 21.6 14l-2.2.4 1 2-1.1.5-1-2-1.5 1.5V10.5Z"/></svg>',
+  '<svg viewBox="0 0 24 24"><rect x="2.5" y="6.5" width="14" height="11" rx="1.8"/><path d="M7 21h5M9.5 17.5V21"/><path d="M13.5 8.5h7M18 6l2.5 2.5L18 11"/></svg>',
+  '<svg viewBox="0 0 24 24"><path d="M3.5 3.2 11.2 8.5l-3.1.7 1.6 3.3-1.5.7-1.6-3.3-2.9 2.3V3.2Z"/><path d="M12.3 11.2 20 16.5l-3.1.7 1.6 3.3-1.5.7-1.6-3.3-2.9 2.3v-9Z"/></svg>',
+  '<svg viewBox="0 0 24 24"><rect x="2" y="3.5" width="8.5" height="11" rx="1.6"/><rect x="13.5" y="9" width="8.5" height="11" rx="1.6"/><path d="M4.6 6.4 8.2 8.6l-1.6.4.8 1.6-.8.4-.8-1.6-1.2 1V6.4Z"/><path d="M16.1 11.9l3.6 2.2-1.6.4.8 1.6-.8.4-.8-1.6-1.2 1v-4Z"/></svg>',
 ];
 const HK_ROWS = ["Voltar ao PC de origem", "Alternar entre os PCs", "Sair do programa", "Ligar/desligar envio (enviar mouse 2)", "Segurar: mexer o cursor do outro", "Travar a borda"];
 const START_HINT = "Escolha o outro PC na lista ou clique em Iniciar nos dois.";
@@ -21,10 +28,10 @@ let locked = false;    // borda travada (quem sabe e o motor)
 let linked = false;    // pareado com o outro PC agora
 let follow = false;    // volta sozinho ao ultimo PC enquanto nao houver conexao
 let downAt = 0;        // desde quando esta sem conexao
-let myIp = null;      // IP deste PC na rede
+let myIp = null;       // IP deste PC na rede
 let linux = false;     // no Linux este PC so recebe (modo vai e volta)
-let own = [];            // monitores deste PC: [x, y, w, h]
-let fromNet = false;     // a lista do outro PC veio pela conexao
+let own = [];          // monitores deste PC: [x, y, w, h]
+let fromNet = false;   // a lista do outro PC veio pela conexao
 let st = { kind: "idle", title: "Parado", detail: START_HINT };
 
 // ---------- estado e configuracao
@@ -34,7 +41,9 @@ function saveLayout() { cfg.rev = (cfg.rev || 0) + 1; save(); }
 
 function setStatus(kind, title, detail) {
   st = { kind, title, detail };
-  $("c-status").className = "status " + kind;
+  const box = $("c-status");
+  box.classList.remove("idle", "ok", "ctl", "wait", "err");
+  box.classList.add(kind);
   if (typeof refreshPeers === "function" && cfg) refreshPeers();
   $("s-title").textContent = title;
   $("s-detail").textContent = detail;
@@ -129,43 +138,58 @@ function drawMonitors(dragOff) {
   svg.setAttribute("viewBox", `${view.x} ${view.y} ${view.w} ${view.h}`);
   svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
   svg.innerHTML = "";
-  // tamanho de letra em pixels de tela, convertido para as unidades do desenho
   const box = svg.getBoundingClientRect();
   const upx = Math.max(view.w / Math.max(box.width, 1), view.h / Math.max(box.height, 1));
   const fs = upx * 14;
-  const mk = (tag, attrs, parent) => { const e = document.createElementNS(SVG, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); (parent || svg).appendChild(e); return e; };
-  const label = (g, m, txt) => {
-    mk("text", { x: m[0] + m[2] / 2, y: m[1] + m[3] / 2 - fs * 0.5, "font-size": fs * 2 }, g).textContent = txt;
-    mk("text", { x: m[0] + m[2] / 2, y: m[1] + m[3] / 2 + fs * 1.1, "font-size": fs * 0.8 }, g).textContent = `${m[2]} x ${m[3]}`;
+  const mk = (tag, attrs, parent) => { const e = document.createElementNS(SVGNS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); (parent || svg).appendChild(e); return e; };
+
+  // defs: tom de calcario (este PC) e de lápis (outro PC)
+  const defs = mk("defs", {});
+  const grad = (id, a, b) => {
+    const g = mk("linearGradient", { id, x1: "0", y1: "0", x2: "0", y2: "1" }, defs);
+    mk("stop", { offset: "0", "stop-color": a }, g);
+    mk("stop", { offset: "1", "stop-color": b }, g);
   };
+  grad("gOwn", "#F8F0DC", "#E1D0A8");
+  grad("gRem", "#82ABFF", "#4471DF");
 
-  const gOwn = mk("g", { class: "m own" });
-  own.forEach((m, i) => { mk("rect", { x: m[0], y: m[1], width: m[2], height: m[3] }, gOwn); label(gOwn, m, String(i + 1)); });
-  const gRem = mk("g", { class: "m rem" + (dragOff ? " drag" : "") });
-  rem.forEach((m, i) => { mk("rect", { x: m[0], y: m[1], width: m[2], height: m[3] }, gRem); label(gRem, m, String.fromCharCode(65 + i)); });
-
-  // nomes dos grupos
-  const bo = bbox(own), br = bbox(rem);
-  // o nome de cada grupo vai do lado de fora (em cima, ou embaixo se o outro grupo estiver em cima)
-  const remAbove = br.b <= bo.t, remBelow = br.t >= bo.b;
-  const gy = (b, below) => (below ? b.b + fs * 1.1 : b.t - fs * 0.7);
-  mk("text", { class: "group", x: bo.l, y: gy(bo, remAbove), "font-size": fs * 0.75 }).textContent = "Este PC";
-  mk("text", { class: "group", x: br.l, y: gy(br, remBelow), "font-size": fs * 0.75 }).textContent = fromNet ? "Outro PC" : "Outro PC (estimado)";
+  const drawSet = (list, kind, nameOf, extra) => {
+    const g = mk("g", { class: "m " + kind + extra });
+    list.forEach((m, i) => {
+      const hw = Math.min(m[2], m[3]) * 0.022;
+      mk("rect", { class: "bezel", x: m[0] - hw, y: m[1] - hw, width: m[2] + hw * 2, height: m[3] + hw * 2, rx: hw * 1.6 }, g);
+      mk("rect", { class: "scr", x: m[0], y: m[1], width: m[2], height: m[3], rx: hw * 0.7, fill: `url(#g${kind === "own" ? "Own" : "Rem"})` }, g);
+      mk("text", { class: "m-name", x: m[0] + m[2] / 2, y: m[1] + m[3] / 2 - fs * 0.62, "font-size": fs * 1.85 }, g).textContent = nameOf(i);
+      mk("text", { class: "m-res", x: m[0] + m[2] / 2, y: m[1] + m[3] / 2 + fs * 1.05, "font-size": fs * 0.72 }, g).textContent = `${m[2]} × ${m[3]}`;
+    });
+    return g;
+  };
+  drawSet(own, "own", (i) => String(i + 1), "");
+  const gRem = drawSet(rem, "rem", (i) => String.fromCharCode(65 + i), dragOff ? " drag" : "");
 
   // pontes: onde as bordas se encostam, o cursor passa (tracejada = travada)
-  const bridge = "bridge" + (locked ? " locked" : "");
+  const segs = [];
   for (const a of own.map(R)) for (const b of rem.map(R)) {
     if (a.r === b.l || a.l === b.r) {
       const x = a.r === b.l ? a.r : a.l, t = Math.max(a.t, b.t), bt = Math.min(a.b, b.b);
-      if (bt > t) mk("line", { class: bridge, x1: x, y1: t, x2: x, y2: bt });
+      if (bt > t) segs.push([x, t, x, bt]);
     }
     if (a.b === b.t || a.t === b.b) {
       const y = a.b === b.t ? a.b : a.t, l = Math.max(a.l, b.l), r = Math.min(a.r, b.r);
-      if (r > l) mk("line", { class: bridge, x1: l, y1: y, x2: r, y2: y });
+      if (r > l) segs.push([l, y, r, y]);
     }
   }
+  for (const [x1, y1, x2, y2] of segs) mk("line", { class: "bridge-glow" + (locked ? " locked" : ""), x1, y1, x2, y2 });
+  for (const [x1, y1, x2, y2] of segs) mk("line", { class: "bridge" + (locked ? " locked" : ""), x1, y1, x2, y2 });
 
-  gRem.addEventListener("pointerdown", startDrag);
+  // nomes dos grupos: do lado de fora (em cima, ou embaixo se o outro grupo estiver em cima)
+  const bo = bbox(own), br = bbox(rem);
+  const remAbove = br.b <= bo.t, remBelow = br.t >= bo.b;
+  const gy = (b, below) => (below ? b.b + fs * 1.15 : b.t - fs * 0.75);
+  mk("text", { class: "group", x: bo.l, y: gy(bo, remAbove), "font-size": fs * 0.78 }).textContent = "Este PC";
+  mk("text", { class: "group", x: br.l, y: gy(br, remBelow), "font-size": fs * 0.78 }).textContent = fromNet ? "Outro PC" : "Outro PC (estimado)";
+
+  if (cfg.mode === 0) gRem.addEventListener("pointerdown", startDrag);
 }
 
 function startDrag(e) {
@@ -198,6 +222,9 @@ function startDrag(e) {
 let drawTurn = 0;
 async function render() {
   const m = cfg.mode;
+  $("v-main").classList.toggle("running", running);
+  $("v-main").classList.toggle("local", m === 3);
+  $("c-status").classList.toggle("noduo", m === 3);
   $("duo").hidden = m === 3;
   $("duo").classList.toggle("flip", m === 0 && cfg.side === 0);
   $("duo-own").textContent = myName || "Este PC";
@@ -209,11 +236,12 @@ async function render() {
   MODES.forEach(([name, about], i) => {
     const li = document.createElement("li");
     const b = document.createElement("button");
+    b.type = "button";
     b.className = i === m ? "on" : "";
     b.disabled = running || (linux && i !== 0);
-    b.innerHTML = "<b></b><small></small>";
-    b.firstChild.textContent = name;
-    b.lastChild.textContent = i === m ? about : ""; // so o modo escolhido explica o que faz
+    b.innerHTML = `<span class="mode-ic">${MODE_ICONS[i]}</span><b></b><small></small>`;
+    b.querySelector("b").textContent = name;
+    b.querySelector("small").textContent = i === m ? about : ""; // so o modo escolhido explica o que faz
     b.title = linux && i !== 0 ? "Só no Windows por enquanto." : about;
     b.onclick = () => { cfg.mode = i; save(); render(); };
     li.appendChild(b);
@@ -249,23 +277,30 @@ async function render() {
   const turn = ++drawTurn;
   const names = await Promise.all(cfg.hk.map((h) => invoke("key_name", h)));
   if (turn !== drawTurn) return;
+
+  // os mesmos atalhos aparecem na tela principal, no cartao "Atalhos rápidos"
+  $("tip-back").textContent = names[0];
+  $("tip-switch").textContent = names[1];
+  $("tip-lock").textContent = names[5];
+
   const hks = $("hks");
   hks.replaceChildren();
   const note = $("mon-note");
   note.classList.toggle("locked", locked);
   note.textContent = locked ? `Borda travada: o cursor não troca de PC. ${linux ? "Destrave pelo atalho no outro PC." : names[5] + " destrava."}`
-    : "Arraste o azul para onde o outro PC fica na sua mesa. O cursor passa pela linha branca.";
+    : "Arraste o bloco azul para onde o outro PC fica na sua mesa. O cursor passa pela linha dourada.";
   for (const i of HK_ORDER) {
     const row = document.createElement("div");
     row.className = "hk";
     const label = document.createElement("small");
     label.textContent = HK_ROWS[i];
     const b = document.createElement("button");
-    b.className = capture === i ? "listen" : "";
+    b.type = "button";
+    b.className = "keycap" + (capture === i ? " listen" : "");
     b.textContent = capture === i ? "Aperte a tecla..." : names[i];
     b.onclick = () => { capture = i; hint(""); render().then(() => hks.children[HK_ORDER.indexOf(i)].lastChild.focus()); };
     // so vale sair do botao que ainda esta na tela (redesenhar tambem tira o foco)
-    b.onblur = () => { if (capture === i && b.isConnected && b.className === "listen") { capture = null; render(); } };
+    b.onblur = () => { if (capture === i && b.isConnected && b.classList.contains("listen")) { capture = null; render(); } };
     b.onkeydown = (e) => onKey(e, i);
     row.append(label, b);
     hks.appendChild(row);
@@ -436,14 +471,26 @@ async function setRange(v) {
   // o lado Rust recebe a faixa nova pelo save()
   setTimeout(() => { refreshIp(); refreshPeers(); }, 150);
 }
-function ipRow(title, sub, range) {
+function ipRow(title, sub, range, vpn) {
   const b = document.createElement("button");
-  b.className = range === cfg.net ? "on" : "";
+  b.type = "button";
+  b.className = "ip-opt" + (range === cfg.net ? " on" : "");
+  const main = document.createElement("span");
+  main.className = "ip-opt-main";
   const t = document.createElement("b");
   t.textContent = title;
   const s = document.createElement("small");
   s.textContent = sub;
-  b.append(t, s);
+  if (vpn) { const v = document.createElement("em"); v.className = "badge-vpn"; v.textContent = "VPN"; s.appendChild(v); }
+  main.append(t, s);
+  const chk = document.createElementNS(SVGNS, "svg");
+  chk.setAttribute("viewBox", "0 0 24 24");
+  chk.setAttribute("class", "ip-check");
+  chk.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS(SVGNS, "path");
+  p.setAttribute("d", "m5 12.5 4.5 4.5L19 7.5");
+  chk.appendChild(p);
+  b.append(main, chk);
   b.onclick = () => { $("ipdlg").close(); setRange(range); };
   return b;
 }
@@ -452,8 +499,8 @@ async function openIps() {
   $("ip-err").hidden = true;
   try { list = await invoke("interfaces"); } catch (e) { $("ip-err").textContent = String(e); $("ip-err").hidden = false; }
   $("ip-list").replaceChildren(
-    ...list.map((i) => ipRow(i.ip, i.name, i.range)),
-    ipRow("Todos", "", ""),
+    ...list.map((i) => ipRow(i.ip, i.name, i.range, i.private === false)),
+    ipRow("Todas as redes", "Não filtrar por faixa de IP", ""),
   );
   $("net-own").value = list.some((i) => i.range === cfg.net) ? "" : cfg.net;
   $("ipdlg").showModal();
@@ -483,6 +530,20 @@ async function refreshIp() {
 }
 
 // ---------- PCs achados na rede
+const PEER_ICON = {
+  monitor: '<svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12.5" rx="2"/><path d="M8.5 20.5h7M12 17v3.5"/></svg>',
+  power: '<svg viewBox="0 0 24 24"><path d="M12 3.5v8"/><path d="M7.2 6.6a7.5 7.5 0 1 0 9.6 0"/></svg>',
+  radar: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.2"/><path d="M7.8 16.2a6 6 0 0 1 0-8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 19.1a10 10 0 0 1 0-14.2M19.1 4.9a10 10 0 0 1 0 14.2"/></svg>',
+};
+function emptyPeers(title, sub) {
+  const box = document.createElement("div");
+  box.className = "peers-empty";
+  box.innerHTML = `<span class="empty-ic">${PEER_ICON.radar}</span><div><b></b><small></small></div>`;
+  box.querySelector("b").textContent = title;
+  box.querySelector("small").textContent = sub;
+  return box;
+}
+
 let peerList = [];
 async function refreshPeers() {
   let r;
@@ -500,43 +561,40 @@ async function refreshPeers() {
   box.innerHTML = "";
   if (!show) return;
   if (!r.listening) {
-    box.innerHTML = '<span class="hint">Busca de PCs indisponível (porta 47777 ocupada).</span>';
+    box.appendChild(emptyPeers("Busca indisponível", "A porta 47777 está ocupada por outro programa."));
     return;
   }
-  if (show && canWake()) {
+  if (canWake()) {
     const row = document.createElement("div");
     row.className = "peer";
-    row.innerHTML = '<div class="pi"><b></b><small>fora da rede</small></div><button title="Liga o PC pela rede (Wake-on-LAN)">Ligar</button>';
+    row.innerHTML = `<span class="peer-ic wake">${PEER_ICON.power}</span><div class="pi"><b></b><small>fora da rede</small></div><button class="btn btn-join" type="button" title="Liga o PC pela rede (Wake-on-LAN)">Ligar</button>`;
     row.querySelector("b").textContent = lastName();
-    row.lastChild.onclick = wakePeer;
+    row.querySelector("button").onclick = wakePeer;
     box.appendChild(row);
-  } else if (!peerList.length) {
-    box.innerHTML = '<span class="hint"></span>';
-    box.firstChild.textContent = r.outside ? `${r.outside} PC(s) fora da faixa ${cfg.net}. Troque em Selecionar IP.`
-      : cfg.net ? `Procurando na faixa ${cfg.net}...` : "Procurando PCs na rede... abra o Horus no outro PC.";
+    return;
+  }
+  if (!peerList.length) {
+    const sub = r.outside ? `${r.outside} PC(s) fora da faixa ${cfg.net}. Troque em Selecionar IP.`
+      : cfg.net ? `Procurando na faixa ${cfg.net}...` : "Abra o Horus no outro PC. Ele aparece aqui sozinho.";
+    box.appendChild(emptyPeers("Procurando PCs...", sub));
     return;
   }
   for (const p of peerList.slice(0, 5)) {
     const row = document.createElement("div");
     row.className = "peer";
-    const info = document.createElement("div");
-    info.className = "pi";
-    const name = document.createElement("b");
-    name.textContent = p.name;
-    const sub = document.createElement("small");
-    const st = document.createElement("i");
-    st.className = p.state;
-    st.textContent = p.state;
-    sub.append(p.ip + (p.port !== "7777" ? ":" + p.port : "") + ", ", st);
-    info.append(name, sub);
-    const b = document.createElement("button");
+    row.innerHTML = `<span class="peer-ic">${PEER_ICON.monitor}</span><div class="pi"><b></b><small><span class="ip"></span><i></i></small></div><button class="btn btn-join" type="button"></button>`;
+    row.querySelector("b").textContent = p.name;
+    row.querySelector(".ip").textContent = p.ip + (p.port !== "7777" ? ":" + p.port : "");
+    const badge = row.querySelector("i");
+    badge.className = "peer-state " + p.state;
+    badge.textContent = p.state;
+    const b = row.querySelector("button");
     const cur = cfg.ip.trim() === p.ip && running;
-    b.className = cur ? "cur" : "";
+    b.classList.toggle("cur", cur);
     b.textContent = cur ? "Em uso" : "Conectar";
     b.disabled = cur;
     b.title = "Usar o IP " + p.ip + " e iniciar";
     b.onclick = () => connectTo(p);
-    row.append(info, b);
     box.appendChild(row);
   }
 }
@@ -601,6 +659,7 @@ async function connectTo(p) {
 function setPerm(ok) {
   const b = $("t-admin"), t = $("t-adm");
   b.textContent = ok ? "Liberada" : "Liberar";
+  b.classList.toggle("btn-gold", !ok);
   t.title = ok ? "Este PC pode receber o mouse e o teclado." : "Clique para liberar (pede a senha do Linux uma vez).";
   $("admin-warn").hidden = ok;
   b.disabled = ok;
@@ -656,6 +715,7 @@ function bind() {
   };
   $("mon-auto").onclick = () => { cfg.layout = null; cfg.side = 1; cfg.layout = autoLayout(1); saveLayout(); view = null; render(); };
   $("hk-reset").onclick = () => { cfg.hk = defaults.map((h) => ({ ...h })); hint(""); save(); render(); };
+  $("tips-more").onclick = () => showTab("keys");
   $("go").onclick = () => { if (running) end(); else { cfg.pass_lost = false; begin(); } };
   $("log-clear").onclick = () => ($("log").innerHTML = "");
   $("quit").onclick = () => invoke("quit");
